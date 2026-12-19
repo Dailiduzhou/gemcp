@@ -2,20 +2,16 @@
 
 [首页](../README.md) · [部署](deployment.md) · [安全](security.md) · [工具](tools.md) · [验收](acceptance.md)
 
-这是一份目标设计。先用最小服务验证 Gemini 接入，再引入能执行代码的沙箱。不要把完整架构作为 M1 的前置条件。
+## 当前调用链
 
-## 两条调用链
-
-**M1：** Gemini Web → 公网 HTTPS → 现有 Caddy → Gateway（临时 Key 认证，只有 `ping`）。
-
-**正式版：**
+Gemini Web 通过 `https://<公网域名>/mcp/<key>` 调用网关。目前唯一公开的 MCP 工具是 `ping`。
 
 ```mermaid
 flowchart LR
     G[Gemini Web] -->|HTTPS 443| C[Caddy]
     subgraph ECS[Linux ECS]
       C -->|内部 HTTP| A[Gateway: gemcp serve]
-      A -->|仅网关可读写| D[(认证数据)]
+      A -->|仅网关可读写| D[(静态密钥)]
       A -->|Unix socket| W[Sandbox: gemcp worker]
       W --> P[(工作区)]
       W --> K[(依赖缓存)]
@@ -23,37 +19,35 @@ flowchart LR
     W -->|受限出站| I[公网]
 ```
 
-同一 Rust 二进制以两种模式启动，使用两个镜像和两个权限域。服务没有 Docker 管理权限，只有宿主机上的管理员能部署或重建沙箱。
-
-| 组件 | 职责 | 不负责 |
-| --- | --- | --- |
-| Caddy | HTTPS、证书续期、整站反代 | 执行工具、保存认证数据库 |
-| `gemcp serve` | Actix Web、认证、请求限制、MCP 协议、结果格式化 | 访问工作区、启动 Shell、调用 Docker |
-| `gemcp worker` | 文件操作、进程组、任务日志、网页抓取 | 监听公网、持有 OAuth 凭据、管理容器 |
-| `gemcpctl` | 宿主机上的安装、检查、备份及 Compose 管理 | 常驻 Web 后台、远程管理 API |
+Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfile 的 `gateway` 目标构建网关，`sandbox` 目标构建唯一的沙箱镜像，内含 Python、uv、Rust、clang/LLVM 等完整开发工具链。两个容器都没有 Docker 管理权限。
 
 ### 协议与进程边界
 
-- **HTTP**：以 Actix Web 为唯一 HTTP 框架。优先用官方 `rmcp` 和第三方 `rmcp-actix-web` 适配层，M1 先验证依赖版本、工作线程、路由与请求体兼容性，再提交锁文件。不为适配启动第二套 HTTP 服务。
-- **MCP**：单端点 Streamable HTTP，无状态会话，优先普通 JSON 响应。支持初始化、通知、工具枚举和调用。第一版不提供旧版 SSE 传输、长期事件流、Resources、Prompts 或 Sampling。MCP 无状态不代表 OAuth 授权、工作区或任务没有状态。
-- **内部通信**：Gateway 是客户端，Worker 只在 `/run/gemcp/worker.sock` 监听。共享专用运行时卷，不共享 TCP 网络、工作区或认证目录。消息有版本、请求 ID、明确的操作类型和大小限制；超时或协议不匹配时返回可诊断错误，不回退到宿主机执行。
-- **故障语义**：Worker 返回值视为不可信输入。网关不能根据响应执行本地命令或打开任意路径。断线时不得自动重试写入、命令启动等非幂等操作。长任务由 Worker 管理，HTTP 断开不等于任务取消。
+- 现有 Caddy 终止 HTTPS，保留 Host 和路径。网关通过 Actix Web、`rmcp` 和 `rmcp-actix-web` 提供无状态 Streamable HTTP，处理初始化、通知、工具枚举和调用。
+- 网关只接入反代网络，Worker 只接入沙箱网络。两者只共享 `data/run`。网关连接 `/run/gemcp/worker.sock`，每次连接传递一对带长度前缀的 JSON 请求和响应，校验版本、请求 ID 和帧大小。
+- Compose 下由 Worker 返回 `pong`。Worker 不可用或处于隔离状态时，网关报告工具错误。仅在未配置 `GEMCP_WORKER_SOCKET` 的独立网关模式下，网关自行响应 `ping`。
 
-## 代码组织目标
+## 代码组织与命令
 
-一个 Cargo Package、一个二进制。`src/gateway/` 管理 MCP 与认证，`src/worker/` 管理沙箱操作，`src/protocol/` 只定义内部消息。配置和错误处理放在公共模块。`tests/` 放协议与集成测试，`deploy/` 放镜像、Compose、Caddy 示例和管理脚本。按里程碑增加文件，不预建空模块。
+| 位置 | 职责 |
+| --- | --- |
+| `src/main.rs` | 分派 `serve`（默认）、`worker`、`probe-isolation`、`key show`、`key rotate` 和 `healthcheck` |
+| `src/gateway/` | HTTP 与 MCP 服务、认证、限速、健康检查、工具注册和 Worker 客户端 |
+| `src/worker/` | Unix 套接字服务、出站隔离探测、内部操作 `ping` 和 `info` |
+| `src/protocol.rs` | 内部消息、帧编解码和协议错误 |
+| `src/key.rs`、`src/config.rs`、`src/error.rs` | 密钥管理、配置和错误处理 |
 
-正式版二进制子命令为 `serve`、`worker`、`info`、`check` 和 `--version`。日常运维使用 `gemcpctl`。不要求在低配 ECS 上编译 Rust。
+## 里程碑
 
-## 里程碑与完成条件
-
-| 阶段 | 交付范围 | 进入下一阶段前要有的证据 |
+| 阶段 | 状态 | 依据与后续工作 |
 | --- | --- | --- |
-| M1 接入 | Key 原型、`ping`、容器与反代示例、协议测试 | Gemini 发现工具并返回 `pong`，或记录明确的认证阻塞，转入仅含 `ping` 的 OAuth 接入验证 |
-| M2 认证 | 单用户 OAuth、PKCE、SQLite、刷新与撤销；按实测决定 DCR | Gemini 已完成授权和工具调用；错误凭据、重放和撤销测试通过 |
-| M3 沙箱 | 双容器、Unix Socket、网络规则、非 root、资源限制及持久化 | 真实 Docker 主机上的隔离与重启检查通过，不开放未隔离的 Shell |
-| M4 工具 | [10 个工具](tools.md)、异步任务、输出上限 | 文件冲突、越界、任务取消、输出截断和抓取边界测试通过 |
-| M5 发布 | `gemcpctl`、预构建镜像、在线和离线包、CI | 在干净主机上完成安装、升级、恢复和卸载演练 |
+| M1 接入 | 已完成 | 2026-12-19 本地协议、公网 HTTPS 和 Gemini Web 实际调用均通过 |
+| M2 OAuth | 已放弃 | M1 证实 Gemini 可直接使用带密钥的 URL，单用户部署长期采用静态路径密钥作为唯一正式认证方式 |
+| M3 沙箱 | 已实现，重启验收部分通过 | 真实 Docker 主机已验证网络、权限、运行期隔离与容器重启，待维护窗口验证 Docker 守护进程重启和整机重启 |
+| M4 工具 | 未开始 | [10 个工具](tools.md)、异步任务和输出上限 |
+| M5 发布 | 未开始 | [安装器和发布包](deployment.md)、CI、升级与恢复演练 |
+
+各项证据见[接入与验收](acceptance.md)和[交接说明](handoff.md)。
 
 ## 不在第一版做的事
 
