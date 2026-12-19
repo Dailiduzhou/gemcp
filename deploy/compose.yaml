@@ -1,0 +1,90 @@
+name: gemcp
+
+services:
+  gateway:
+    image: ${GEMCP_IMAGE:-gemcp-gateway:0.2.0}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: gateway
+    restart: unless-stopped
+    environment:
+      GEMCP_DOMAIN: ${GEMCP_DOMAIN:?set GEMCP_DOMAIN in .env (public hostname without scheme or path)}
+      GEMCP_BIND: 0.0.0.0
+      GEMCP_PORT: "8765"
+      GEMCP_LOG_LEVEL: ${GEMCP_LOG_LEVEL:-info}
+      GEMCP_WORKERS: ${GEMCP_WORKERS:-2}
+      GEMCP_KEY_DIR: /var/lib/gemcp/auth
+      GEMCP_RATE_LIMIT_PER_MINUTE: ${GEMCP_RATE_LIMIT_PER_MINUTE:-120}
+      GEMCP_MAX_BODY_BYTES: ${GEMCP_MAX_BODY_BYTES:-65536}
+      GEMCP_WORKER_SOCKET: /run/gemcp/worker.sock
+      GEMCP_WORKER_TIMEOUT_SECS: ${GEMCP_WORKER_TIMEOUT_SECS:-30}
+    volumes:
+      - ./data/auth:/var/lib/gemcp/auth
+      - ./data/run:/run/gemcp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    init: true
+    pids_limit: 64
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    networks:
+      gateway:
+        aliases: ["gemcp-gateway"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Only the worker mounts the workspace. Never attach it to the gateway network.
+  worker:
+    image: ${GEMCP_SANDBOX_IMAGE:-gemcp-sandbox:0.2.0}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: sandbox
+    restart: unless-stopped
+    init: true
+    command: ["worker"]
+    environment:
+      GEMCP_WORKER_SOCKET: /run/gemcp/worker.sock
+      GEMCP_LOG_LEVEL: ${GEMCP_LOG_LEVEL:-info}
+      GEMCP_FORBIDDEN_TARGETS: ${GEMCP_FORBIDDEN_TARGETS:?set GEMCP_FORBIDDEN_TARGETS (host, other networks and metadata IP:port list)}
+      GEMCP_ISOLATION_CHECK_SECS: ${GEMCP_ISOLATION_CHECK_SECS:-30}
+    volumes:
+      - ./data/run:/run/gemcp
+      - ./data/workspace:/workspace
+      - ./data/cache:/cache
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    pids_limit: 256
+    mem_limit: ${GEMCP_SANDBOX_MEMORY:-384m}
+    memswap_limit: 1280m
+    cpus: ${GEMCP_SANDBOX_CPUS:-1.5}
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    networks: [sandbox]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  gateway:
+    external: true # existing Caddy edge network on the target host; never attach the sandbox to it
+    name: ${GEMCP_EDGE_NETWORK:?set GEMCP_EDGE_NETWORK in .env (existing Docker network of the reverse proxy)}
+  sandbox:
+    name: ${GEMCP_SANDBOX_NETWORK:-gemcp_sandbox}
+    driver: bridge
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: ${GEMCP_SANDBOX_SUBNET:-172.31.100.0/24}

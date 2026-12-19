@@ -1,0 +1,24 @@
+[package]
+name = "gemcp"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+actix-web = "4"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+rand = "0.10"
+rmcp = { version = "3", features = ["server", "transport-streamable-http-server", "macros"] }
+rmcp-actix-web = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+serial_test = "3"
+tempfile = "3"
+tokio-test = "0.4"

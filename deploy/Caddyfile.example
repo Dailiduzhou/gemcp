@@ -1,0 +1,9 @@
+# For host Caddy only, publish 127.0.0.1:8765:8765 on the gateway and use
+# reverse_proxy 127.0.0.1:8765. Never expose the gateway directly on a public port.
+# When editing a running Caddyfile, run caddy validate before caddy reload.
+
+# gemcp M1 gateway. The URL path carries the test key, so this site must not
+# enable access logging. Host and path are preserved by default in reverse_proxy.
+mcp.example.com {
+	reverse_proxy gemcp-gateway:8765
+}
