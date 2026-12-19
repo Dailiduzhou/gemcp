@@ -14,7 +14,7 @@ pub mod worker;
 use config::Config;
 use gateway::worker::{WorkerClient, WorkerError as ClientError};
 use protocol::{ErrorCode, MAX_FRAME_BYTES, decode_response, read_frame, write_frame};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Write},
@@ -49,6 +49,9 @@ fn settings(path: &Path, target: SocketAddr) -> Config {
         key_dir: Default::default(),
         rate_limit_per_minute: 120,
         max_body_bytes: 65536,
+        max_output_bytes: 32768,
+        workspace_dir: path.parent().unwrap().into(),
+        cache_dir: path.parent().unwrap().join("cache"),
         worker_socket: Some(path.into()),
         worker_timeout_secs: 3,
         forbidden_targets: vec![target],
@@ -101,6 +104,7 @@ async fn reachable_target_refuses_startup_before_accept() {
             }
         }
         worker::serve(
+            worker::WorkerState::new(&settings(&path, target)),
             || async { panic!("accepted before startup check") },
             move || async move {
                 IsolationReport {
@@ -131,6 +135,7 @@ async fn non_socket_is_never_removed() {
 
 // The fallback replaces only bind/connect, the probe outcome and the OS signal.
 struct Local {
+    dir: tempfile::TempDir,
     client: Arc<WorkerClient>,
     reachable: Arc<AtomicBool>,
     stop: oneshot::Sender<()>,
@@ -139,6 +144,8 @@ struct Local {
 
 impl Local {
     fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = worker::WorkerState::new(&settings(&dir.path().join("w"), address(&None)));
         let (tx, rx) = mpsc::unbounded_channel();
         let rx = tokio::sync::Mutex::new(rx);
         let (stop, stopped) = oneshot::channel();
@@ -152,6 +159,7 @@ impl Local {
         }));
         let task = tokio::spawn(async move {
             worker::serve(
+                state,
                 || async {
                     rx.lock()
                         .await
@@ -178,6 +186,7 @@ impl Local {
             .await
         });
         Self {
+            dir,
             client: Arc::new(client),
             reachable,
             stop,
@@ -191,7 +200,7 @@ impl Local {
     }
 }
 
-async fn exercise(client: Arc<WorkerClient>) {
+async fn exercise(client: Arc<WorkerClient>, dir: &Path) {
     let ping = client.call("ping", json!({})).await.unwrap();
     assert_eq!(
         ping,
@@ -200,7 +209,7 @@ async fn exercise(client: Arc<WorkerClient>) {
     let info = client.call("info", json!({})).await.unwrap();
     assert_eq!(
         info,
-        json!({"version":env!("CARGO_PKG_VERSION"),"isolated":true,"workspace":"/workspace","cache":"/cache"})
+        json!({"version":env!("CARGO_PKG_VERSION"),"isolated":true,"workspace":dir,"cache":dir.join("cache")})
     );
     let error = client.call("nope", json!({})).await.unwrap_err();
     assert!(matches!(error, ClientError::Remote {code, ..} if code=="unknown_op"));
@@ -260,7 +269,7 @@ async fn worker_roundtrips_stale_socket_and_capacity() {
         Err(error) => {
             fallback(error, "Unix");
             let local = Local::start();
-            timeout(LIMIT, exercise(local.client.clone()))
+            timeout(LIMIT, exercise(local.client.clone(), local.dir.path()))
                 .await
                 .unwrap();
             local.shutdown().await;
@@ -272,7 +281,7 @@ async fn worker_roundtrips_stale_socket_and_capacity() {
         biased;
         result = worker::run(settings(&path, target)) => panic!("worker exited: {result:?}"),
         _ = async {
-            timeout(LIMIT, exercise(client)).await.unwrap();
+            timeout(LIMIT, exercise(client,dir.path())).await.unwrap();
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
         } => (),
     }
@@ -380,6 +389,8 @@ async fn sigterm_drains_and_unlinks_socket() {
     let child = Command::new(env!("CARGO_BIN_EXE_gemcp"))
         .env_clear()
         .env("GEMCP_WORKER_SOCKET", &path)
+        .env("GEMCP_WORKSPACE_DIR", dir.path())
+        .env("GEMCP_CACHE_DIR", dir.path().join("cache"))
         .env("GEMCP_FORBIDDEN_TARGETS", target.to_string())
         .env("GEMCP_KEY_DIR", "")
         .arg("worker")
@@ -425,4 +436,422 @@ async fn sigterm_drains_and_unlinks_socket() {
     .await;
     assert!(result.unwrap().success());
     assert!(!path.exists());
+}
+
+struct Files {
+    dir: tempfile::TempDir,
+    client: WorkerClient,
+}
+
+impl Files {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = worker::WorkerState::new(&settings(&dir.path().join("w"), address(&None)));
+        let mut client = WorkerClient::new("unused".into(), Duration::from_secs(15));
+        client.connector = Some(Box::new(move || {
+            let (client, stream) = UnixStream::pair()?;
+            let state = state.clone();
+            tokio::spawn(async move { worker::handle(stream, state).await.unwrap() });
+            Ok(client)
+        }));
+        Self { dir, client }
+    }
+    fn put(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    async fn run(&self, op: &str, args: Value) -> Value {
+        let result = self.client.call(op, args.clone()).await.unwrap();
+        assert_eq!(result["ok"], true, "{op}: {result}");
+        let text = result["text"].as_str().unwrap();
+        let max = args["max_output_bytes"]
+            .as_u64()
+            .unwrap_or(32768)
+            .clamp(1024, 1048576);
+        assert!(text.len() <= max as usize);
+        assert!(!text.contains(self.dir.path().to_str().unwrap()));
+        result
+    }
+    async fn error(&self, op: &str, args: Value, code: &str) {
+        let result = self.client.call(op, args).await.unwrap();
+        assert_eq!(result["ok"], false, "{op}: {result}");
+        assert_eq!(result["error"]["code"], code, "{op}: {result}");
+        assert!(!result["error"]["message"].as_str().unwrap().contains('/'));
+    }
+}
+
+#[tokio::test]
+async fn file_argument_validation() {
+    let f = Files::new();
+    for (op, args) in [
+        ("workspace_snapshot", json!({"path":3})),
+        ("workspace_snapshot", json!({"unknown":true})),
+        ("list_files", json!({"limit":0})),
+        ("list_files", json!({"limit":1.5})),
+        ("list_files", json!({"limit":1001})),
+        ("list_files", json!({"glob":"["})),
+        ("search_code", json!({"query":""})),
+        ("search_code", json!({"query":"x","regex":"true"})),
+        ("search_code", json!({"query":"x","context_lines":6})),
+        ("read_files", json!({"files":[]})),
+        ("read_files", json!({"files":vec![json!({"path":"x"});11]})),
+        (
+            "read_files",
+            json!({"files":[{"path":"x"},{"path":"","end_line":3}]}),
+        ),
+        ("read_files", json!({"files":[{"path":"x","start_line":0}]})),
+        (
+            "read_files",
+            json!({"files":[{"path":"x","end_line":null}]}),
+        ),
+        (
+            "read_files",
+            json!({"files":[{"path":"x","start_line":3,"end_line":2}]}),
+        ),
+        ("write_file", json!({"path":"x","content":"abc"})),
+        (
+            "write_file",
+            json!({"path":"x","mode":"bad","content":"abc"}),
+        ),
+        (
+            "write_file",
+            json!({"path":"x","mode":"append","content":1}),
+        ),
+        ("edit_file", json!({"path":"x","edits":[]})),
+        (
+            "edit_file",
+            json!({"path":"x","edits":vec![json!({"old_text":"a","new_text":""});51]}),
+        ),
+        (
+            "edit_file",
+            json!({"path":"x","edits":[{"old_text":"","new_text":"x"}]}),
+        ),
+    ] {
+        f.error(op, args, "invalid_arguments").await;
+    }
+}
+
+#[tokio::test]
+async fn paths_links_special_files_and_no_host_path_disclosure() {
+    use std::os::unix::fs::symlink;
+    let f = Files::new();
+    let root = f.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret");
+    fs::write(&secret, "secret").unwrap();
+    symlink(&secret, root.join("link")).unwrap();
+    symlink(outside.path(), root.join("escape")).unwrap();
+    symlink(outside.path().join("missing"), root.join("dangling")).unwrap();
+    f.put("nested/file", "safe");
+    symlink("nested", root.join("alias")).unwrap();
+    symlink("nested/file", root.join("local")).unwrap();
+    let fifo = std::ffi::CString::new(root.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: fifo is a valid NUL-terminated temporary path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    for path in [
+        "../x",
+        secret.to_str().unwrap(),
+        "link",
+        "escape/secret",
+        "dangling",
+        "pipe",
+        "bad\0path",
+    ] {
+        let read = f.run("read_files", json!({"files":[{"path":path}]})).await;
+        assert!(
+            matches!(
+                read["structured"]["files"][0]["error"].as_str(),
+                Some("outside_workspace" | "not_regular_file")
+            ),
+            "{read}"
+        );
+        assert!(!read.to_string().contains(outside.path().to_str().unwrap()));
+        for mode in ["append", "overwrite", "create"] {
+            let result = f
+                .client
+                .call(
+                    "write_file",
+                    json!({"mode":mode,"path":path,"content":"bad"}),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    result["error"]["code"].as_str(),
+                    Some("outside_workspace" | "not_regular_file")
+                ),
+                "{result}"
+            );
+        }
+    }
+    f.error(
+        "edit_file",
+        json!({"path":"local","edits":[{"old_text":"safe","new_text":"bad"}]}),
+        "not_regular_file",
+    )
+    .await;
+    f.error(
+        "workspace_snapshot",
+        json!({"path":"escape"}),
+        "not_regular_file",
+    )
+    .await;
+    f.error(
+        "search_code",
+        json!({"path":"link","query":"x"}),
+        "not_regular_file",
+    )
+    .await;
+    f.error("list_files", json!({"path":"../"}), "outside_workspace")
+        .await;
+    assert_eq!(
+        f.run("list_files", json!({})).await["structured"]["entries"],
+        json!(["nested/file"])
+    );
+    assert_eq!(fs::read_to_string(secret).unwrap(), "secret");
+    assert_eq!(
+        fs::read_to_string(root.join("nested/file")).unwrap(),
+        "safe"
+    );
+}
+
+#[tokio::test]
+async fn traversal_globs_search_and_context() {
+    let f = Files::new();
+    for dir in [
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "build",
+    ] {
+        f.put(&format!("src/{dir}/omit.rs"), "hit");
+    }
+    f.put("src/a.rs", "before\nhit.1\nhit.2\nafter\nend\n");
+    f.put("src/b.RS", "hitX3");
+    f.put("binary", b"hit\0");
+    f.put("bad", b"hit\xff");
+    f.put("huge", vec![b'x'; 2 * 1024 * 1024 + 1]);
+    let list = f
+        .run("list_files", json!({"glob":"**/*.rs","path":"src"}))
+        .await;
+    assert_eq!(
+        list["structured"],
+        json!({"entries":["src/a.rs"],"limit":200,"truncated":false})
+    );
+    let limited = f.run("list_files", json!({"limit":2})).await;
+    assert_eq!(
+        limited["structured"],
+        json!({"entries":["bad","binary"],"limit":2,"truncated":true})
+    );
+    let search = f
+        .run("search_code", json!({"query":"hit.","context_lines":1}))
+        .await;
+    assert_eq!(search["structured"]["files_scanned"], 2);
+    assert_eq!(search["structured"]["files_skipped"], 3);
+    assert_eq!(search["structured"]["matches"].as_array().unwrap().len(), 2);
+    assert!(search["text"].as_str().unwrap().starts_with(
+        "src/a.rs-1- before\nsrc/a.rs:2: hit.1\nsrc/a.rs:3: hit.2\nsrc/a.rs-4- after\n"
+    ));
+    let re = f
+        .run(
+            "search_code",
+            json!({"path":"src/a.rs","regex":true,"query":"^hit.2$"}),
+        )
+        .await;
+    assert_eq!(
+        re["structured"]["matches"],
+        json!([{"path":"src/a.rs","line":3,"text":"hit.2"}])
+    );
+    f.error(
+        "search_code",
+        json!({"query":"[","regex":true}),
+        "invalid_regex",
+    )
+    .await;
+    f.put("lines", "界\n".repeat(500));
+    let bounded = f
+        .run("search_code", json!({"query":"界","max_output_bytes":1024}))
+        .await;
+    assert_eq!(bounded["structured"]["truncated"], true);
+    assert!(bounded["structured"]["matches"].as_array().unwrap().len() < 500);
+}
+
+#[tokio::test]
+async fn ranges_hash_partial_failures_and_continuation() {
+    let f = Files::new();
+    f.put("abc", "abc");
+    f.put("dir/text", "one\ntwo\nthree\n");
+    f.put("bin", b"x\0y");
+    let r=f.run("read_files",json!({"files":[{"path":"abc"},{"path":"bin"},{"path":"missing"},{"path":"dir"},{"path":"dir/text","start_line":2,"end_line":2}]})).await;
+    let files = &r["structured"]["files"];
+    assert_eq!(
+        files[0]["hash"],
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(files[1]["error"], "binary_file");
+    assert_eq!(files[2]["error"], "not_found");
+    assert_eq!(files[3]["error"], "is_directory");
+    assert_eq!(files[4]["content"], "two\n");
+    assert!(
+        r["text"]
+            .as_str()
+            .unwrap()
+            .contains("== dir/text lines 2-2 hash sha256:")
+    );
+    assert!(r["text"].as_str().unwrap().contains("   2\ttwo\n"));
+    f.put("many", "line\n".repeat(20000));
+    let r = f
+        .run(
+            "read_files",
+            json!({"files":[{"path":"many"},{"path":"abc"}],"max_output_bytes":1}),
+        )
+        .await;
+    let files = &r["structured"]["files"];
+    assert_eq!(files[0]["truncated"], true);
+    assert_eq!(
+        files[0]["next_line"],
+        files[0]["end_line"].as_u64().unwrap() + 1
+    );
+    assert_eq!(files[1]["skipped"], true);
+    f.put("long", format!("{}界", "a".repeat(8191)));
+    let r = f
+        .run(
+            "read_files",
+            json!({"files":[{"path":"long"}],"max_output_bytes":1024}),
+        )
+        .await;
+    assert_eq!(r["structured"]["files"][0]["line_truncated"], true);
+    assert!(r["text"].as_str().unwrap().ends_with("[truncated]"));
+}
+
+#[tokio::test]
+async fn write_modes_hash_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Files::new();
+    let file = f.dir.path().join("file");
+    let write = |mode: &str, content: &str| json!({"path":"file","content":content,"mode":mode});
+    f.run("write_file", write("create", "a")).await;
+    f.error("write_file", write("create", "b"), "already_exists")
+        .await;
+    let append = f.run("write_file", write("append", "bc")).await;
+    assert_eq!(append["structured"]["bytes_written"], 2);
+    assert_eq!(
+        append["structured"]["hash"],
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "abc");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    f.run("write_file", write("overwrite", "")).await;
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o750);
+    assert_eq!(fs::read(&file).unwrap(), b"");
+    fs::remove_file(&file).unwrap();
+    f.run("write_file", write("append", "x")).await;
+    assert_eq!(fs::read(&file).unwrap(), b"x");
+    fs::remove_file(&file).unwrap();
+    f.run("write_file", write("overwrite", "a")).await;
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
+    f.error(
+        "write_file",
+        json!({"mode":"create","path":"missing/path","content":""}),
+        "not_found",
+    )
+    .await;
+    f.error(
+        "write_file",
+        json!({"mode":"append","path":".","content":""}),
+        "is_directory",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn atomic_edits_validate_original_and_return_context_hunks() {
+    let f = Files::new();
+    let before = "aaa\none\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+    f.put("file", before);
+    let edit = |old: &str, new: &str| json!({"old_text":old,"new_text":new});
+    for (edits, code) in [
+        (vec![edit("one", "x"), edit("absent", "")], "no_match"),
+        (vec![edit("aa", "")], "ambiguous_match"),
+        (vec![edit("one", ""), edit("ne\ntwo", "x")], "overlap"),
+    ] {
+        f.error("edit_file", json!({"path":"file","edits":edits}), code)
+            .await;
+    }
+    let mut args = json!({"path":"file","edits":[edit("ten","done"),edit("one","ten\nextra")],"expected_hash":"old"});
+    f.error("edit_file", args.clone(), "conflict").await;
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("file")).unwrap(),
+        before
+    );
+    let read = f
+        .run("read_files", json!({"files":[{"path":"file"}]}))
+        .await;
+    args["expected_hash"] = read["structured"]["files"][0]["hash"].clone();
+    let result = f.run("edit_file", args.clone()).await;
+    assert_eq!(result["structured"]["previous_hash"], args["expected_hash"]);
+    assert_eq!(result["structured"]["changes"], 2);
+    assert_eq!(result["structured"]["diff_truncated"], false);
+    let diff = result["text"].as_str().unwrap();
+    assert!(
+        diff.contains("@@ -1,5 +1,6 @@\n aaa\n-one\n+ten\n+extra\n two\n three\n four\n"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("@@ -8,4 +9,4 @@\n seven\n eight\n nine\n-ten\n+done\n"),
+        "{diff}"
+    );
+    let actual = fs::read_to_string(f.dir.path().join("file")).unwrap();
+    assert!(actual.starts_with("aaa\nten\nextra\n") && actual.ends_with("done\n"));
+    let truncated=f.run("edit_file",json!({"path":"file","edits":[edit("done",&"界".repeat(2000))],"max_output_bytes":1024})).await;
+    assert_eq!(truncated["structured"]["diff_truncated"], true);
+    assert!(truncated["text"].as_str().unwrap().contains("[truncated:"));
+}
+
+#[tokio::test]
+async fn snapshot_is_metadata_only_and_git_is_optional() {
+    let f = Files::new();
+    f.put("README.md", "private");
+    f.put("Cargo.toml", "private");
+    f.put("src/a", "private");
+    f.put("target/b", "private");
+    f.put(".git/invalid", "private");
+    let r = f.run("workspace_snapshot", json!({})).await;
+    assert_eq!(
+        r["structured"]["structure"],
+        json!(["Cargo.toml", "README.md", "src/"])
+    );
+    assert_eq!(
+        r["structured"]["key_files"][1],
+        json!({"path":"README.md","size":7})
+    );
+    assert!(r["structured"]["versions"].is_object());
+    assert!(r["text"].as_str().unwrap().contains("git: unavailable"));
+    assert!(!r.to_string().contains("private"));
+    // Minimal empty repository fixture. No Git mutation or project scripts.
+    f.put(".git/HEAD", "ref: refs/heads/fixture\n");
+    f.put(".git/config", "[core]\nrepositoryformatversion = 0\n");
+    fs::create_dir_all(f.dir.path().join(".git/refs/heads")).unwrap();
+    fs::create_dir_all(f.dir.path().join(".git/objects")).unwrap();
+    let r = f.run("workspace_snapshot", json!({})).await;
+    if r["structured"]["versions"].get("git").is_some() {
+        assert!(
+            r["structured"]["git"][0]
+                .as_str()
+                .unwrap()
+                .contains("fixture"),
+            "{r}"
+        );
+        assert!(!f.dir.path().join(".git/index").exists());
+    }
+    for i in 0..110 {
+        f.put(&format!("src/f{i}"), "");
+    }
+    let r = f.run("workspace_snapshot", json!({"path":"src"})).await;
+    assert_eq!(r["structured"]["structure"].as_array().unwrap().len(), 100);
+    assert_eq!(r["structured"]["truncated"], true);
 }

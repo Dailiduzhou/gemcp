@@ -1,7 +1,7 @@
 mod auth;
 pub mod health;
-pub mod ping;
 mod rate_limit;
+pub mod tools;
 pub mod worker;
 
 use std::{io, sync::Arc, time::Duration};
@@ -22,8 +22,8 @@ use crate::{
     error::{ConfigError, GatewayError},
     key::KeyStore,
 };
-use ping::PingService;
 use rate_limit::RateLimiter;
+use tools::GemcpService;
 use worker::WorkerClient;
 
 fn not_found() -> HttpResponse {
@@ -62,7 +62,7 @@ pub struct AppFactory {
     worker: Option<Arc<WorkerClient>>,
     keys: web::Data<KeyStore>,
     limiter: web::Data<RateLimiter>,
-    http_service: StreamableHttpService<PingService>,
+    http_service: StreamableHttpService<GemcpService>,
     limit: usize,
 }
 
@@ -83,11 +83,12 @@ impl AppFactory {
         worker: Option<Arc<WorkerClient>>,
     ) -> Self {
         let limit = cfg.max_body_bytes;
+        let output_limit = cfg.max_output_bytes;
         let client = worker.clone();
         let limiter = web::Data::new(RateLimiter::new(cfg.rate_limit_per_minute));
         let http_service = StreamableHttpService::builder()
             .service_factory(Arc::new(move || {
-                Ok(PingService::with_worker(client.clone()))
+                Ok(GemcpService::new(client.clone(), output_limit))
             }))
             .session_manager(Arc::new(LocalSessionManager::default()))
             .stateful_mode(false)

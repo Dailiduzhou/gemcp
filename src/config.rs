@@ -18,6 +18,9 @@ pub struct Config {
     pub key_dir: PathBuf,
     pub rate_limit_per_minute: u32,
     pub max_body_bytes: usize,
+    pub max_output_bytes: usize,
+    pub workspace_dir: PathBuf,
+    pub cache_dir: PathBuf,
     pub worker_socket: Option<PathBuf>,
     pub worker_timeout_secs: u64,
     pub forbidden_targets: Vec<SocketAddr>,
@@ -81,9 +84,12 @@ impl Config {
         let read = |name| {
             let relevant = match name {
                 "GEMCP_LOG_LEVEL" => true,
-                "GEMCP_WORKER_SOCKET" => mode != Mode::Key,
+                "GEMCP_WORKER_SOCKET" | "GEMCP_MAX_OUTPUT_BYTES" => mode != Mode::Key,
                 "GEMCP_WORKER_TIMEOUT_SECS" => mode == Mode::Serve,
-                "GEMCP_FORBIDDEN_TARGETS" | "GEMCP_ISOLATION_CHECK_SECS" => mode == Mode::Worker,
+                "GEMCP_FORBIDDEN_TARGETS"
+                | "GEMCP_ISOLATION_CHECK_SECS"
+                | "GEMCP_WORKSPACE_DIR"
+                | "GEMCP_CACHE_DIR" => mode == Mode::Worker,
                 _ => mode != Mode::Worker,
             };
             (if relevant { get(name) } else { None }, name)
@@ -127,6 +133,25 @@ impl Config {
             (1024..=1_048_576).contains(n)
         })?
         .unwrap_or(65_536);
+        let (value, name) = read("GEMCP_MAX_OUTPUT_BYTES");
+        let max_output_bytes = parse(value, name, "an integer from 1024 to 1048576", |n| {
+            (1024..=1_048_576).contains(n)
+        })?
+        .unwrap_or(32_768);
+        let directory = |name, default: &str| {
+            let (value, variable) = read(name);
+            let path = value.map(PathBuf::from).unwrap_or_else(|| default.into());
+            if path.as_os_str().is_empty() {
+                Err(ConfigError {
+                    variable,
+                    expected: "a non-empty directory path",
+                })
+            } else {
+                Ok(path)
+            }
+        };
+        let workspace_dir = directory("GEMCP_WORKSPACE_DIR", "/workspace")?;
+        let cache_dir = directory("GEMCP_CACHE_DIR", "/cache")?;
         let (value, variable) = read("GEMCP_WORKER_SOCKET");
         let worker_socket = value
             .map(PathBuf::from)
@@ -175,6 +200,9 @@ impl Config {
             key_dir,
             rate_limit_per_minute,
             max_body_bytes,
+            max_output_bytes,
+            workspace_dir,
+            cache_dir,
             worker_socket,
             worker_timeout_secs,
             isolation_check_secs,
@@ -213,6 +241,7 @@ mod tests {
         assert_eq!(cfg.key_dir, PathBuf::from("./data/auth"));
         assert_eq!(cfg.rate_limit_per_minute, 120);
         assert_eq!(cfg.max_body_bytes, 65536);
+        assert_eq!(cfg.max_output_bytes, 32768);
     }
 
     #[test]
@@ -248,10 +277,47 @@ mod tests {
         }
         let cfg = load(targets, "5").unwrap();
         assert_eq!(cfg.forbidden_targets.len(), 2);
+        assert_eq!(cfg.workspace_dir, PathBuf::from("/workspace"));
+        assert_eq!(cfg.cache_dir, PathBuf::from("/cache"));
         assert_eq!(cfg.worker_socket, Some("/run/gemcp/worker.sock".into()));
         let cfg = config(&[("GEMCP_DOMAIN", "localhost")], true).unwrap();
         assert_eq!(cfg.worker_socket, None);
         assert_eq!(cfg.worker_timeout_secs, 30);
+    }
+
+    #[test]
+    fn workspace_settings_only_apply_to_workers() {
+        for mode in [Mode::Serve, Mode::Key] {
+            let cfg = Config::from_vars(
+                |name| match name {
+                    "GEMCP_WORKSPACE_DIR" | "GEMCP_CACHE_DIR" => panic!("worker setting read"),
+                    "GEMCP_DOMAIN" => Some("localhost".into()),
+                    "GEMCP_MAX_OUTPUT_BYTES" if mode == Mode::Key => panic!("tool setting read"),
+                    "GEMCP_MAX_OUTPUT_BYTES" => Some("1024".into()),
+                    _ => None,
+                },
+                mode,
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.max_output_bytes,
+                if mode == Mode::Serve { 1024 } else { 32768 }
+            );
+        }
+        let cfg = Config::from_vars(
+            |name| match name {
+                "GEMCP_WORKSPACE_DIR" => Some("work".into()),
+                "GEMCP_CACHE_DIR" => Some("cache".into()),
+                "GEMCP_MAX_OUTPUT_BYTES" => Some("1048576".into()),
+                "GEMCP_FORBIDDEN_TARGETS" => Some("127.0.0.1:1".into()),
+                _ => None,
+            },
+            Mode::Worker,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_output_bytes, 1048576);
+        assert_eq!(cfg.workspace_dir, PathBuf::from("work"));
+        assert_eq!(cfg.cache_dir, PathBuf::from("cache"));
     }
 
     #[test]
@@ -305,6 +371,7 @@ mod tests {
             ("GEMCP_LOG_LEVEL", &["", "gemcp=bad-level"]),
             ("GEMCP_RATE_LIMIT_PER_MINUTE", &["0", "100001"]),
             ("GEMCP_MAX_BODY_BYTES", &["1023", "1048577"]),
+            ("GEMCP_MAX_OUTPUT_BYTES", &["1023", "1048577", "bad-level"]),
         ] {
             for value in values {
                 let error = config(&[(name, value), ("GEMCP_DOMAIN", "localhost")], true)

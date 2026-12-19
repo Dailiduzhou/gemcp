@@ -1,10 +1,12 @@
+mod files;
 pub mod isolation;
+mod workspace;
 
 use std::{
     fs::{self, DirBuilder, Permissions},
     io,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,17 +33,42 @@ use crate::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(25);
 
-fn dispatch(request: Request, isolated: bool) -> Response {
+pub(crate) struct WorkerState {
+    pub(crate) isolated: AtomicBool,
+    workspace_dir: PathBuf,
+    cache_dir: PathBuf,
+    workspace: Option<workspace::Workspace>,
+    max_output_bytes: usize,
+    writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl WorkerState {
+    pub(crate) fn new(cfg: &Config) -> Arc<Self> {
+        Arc::new(Self {
+            isolated: AtomicBool::new(true),
+            workspace_dir: cfg.workspace_dir.clone(),
+            cache_dir: cfg.cache_dir.clone(),
+            workspace: workspace::Workspace::new(&cfg.workspace_dir).ok(),
+            max_output_bytes: cfg.max_output_bytes,
+            writes: Arc::default(),
+        })
+    }
+}
+
+async fn dispatch(request: Request, state: Arc<WorkerState>) -> Response {
+    let isolated = state.isolated.load(Ordering::Acquire);
     if !isolated {
         return Response::failure(Some(request.id), ErrorCode::Unavailable);
     }
     let result = match request.op.as_str() {
         "ping" => json!({"text":"pong", "version":VERSION, "isolated":isolated}),
         "info" => {
-            json!({"version":VERSION, "isolated":isolated, "workspace":"/workspace", "cache":"/cache"})
+            json!({"version":VERSION, "isolated":isolated, "workspace":state.workspace_dir.to_string_lossy(), "cache":state.cache_dir.to_string_lossy()})
         }
+        "workspace_snapshot" | "list_files" | "search_code" | "read_files" | "write_file"
+        | "edit_file" => files::execute(state, request.op, request.args).await,
         _ => return Response::failure(Some(request.id), ErrorCode::UnknownOp),
     };
     Response::success(request.id, result)
@@ -49,13 +76,13 @@ fn dispatch(request: Request, isolated: bool) -> Response {
 
 pub(crate) async fn handle(
     mut stream: UnixStream,
-    isolated: &AtomicBool,
+    state: Arc<WorkerState>,
 ) -> Result<(), ProtocolError> {
     let request = protocol::read_frame(&mut stream, MAX_FRAME_BYTES)
         .await
         .and_then(|bytes| protocol::decode_request(&bytes));
     let response = match request {
-        Ok(request) => dispatch(request, isolated.load(Ordering::Acquire)),
+        Ok(request) => dispatch(request, state).await,
         Err(error) => error.into_response(),
     };
     let bytes = serde_json::to_vec(&response).map_err(|_| ProtocolError::Invalid {
@@ -114,8 +141,10 @@ pub async fn run(cfg: Config) -> Result<(), WorkerError> {
         return Err(WorkerError::Isolation);
     }
     let (listener, socket) = bind(path)?;
+    let state = WorkerState::new(&cfg);
     let targets = Arc::new(cfg.forbidden_targets);
     serve(
+        state,
         || async { listener.accept().await.map(|(stream, _)| stream) },
         move || {
             let targets = targets.clone();
@@ -139,6 +168,7 @@ pub(crate) async fn serve<
     A: Future<Output = io::Result<UnixStream>>,
     C: Future<Output = isolation::IsolationReport> + Send + 'static,
 >(
+    state: Arc<WorkerState>,
     accept: impl Fn() -> A,
     check: impl Fn() -> C + Send + 'static,
     period: Duration,
@@ -155,11 +185,10 @@ pub(crate) async fn serve<
         return Err(WorkerError::Isolation);
     }
     ready();
-    let isolated = Arc::new(AtomicBool::new(true));
     // Dropping this set also cancels the monitor on listener failure or shutdown.
     let mut monitor = JoinSet::new();
-    let state = isolated.clone();
-    monitor.spawn(async move { isolation::monitor(&state, period, check).await });
+    let monitored = state.clone();
+    monitor.spawn(async move { isolation::monitor(&monitored.isolated, period, check).await });
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -173,9 +202,9 @@ pub(crate) async fn serve<
                     drop(stream);
                     continue;
                 }
-                let isolated = isolated.clone();
+                let state = state.clone();
                 tasks.spawn(async move {
-                    match timeout(REQUEST_DEADLINE, handle(stream, &isolated)).await {
+                    match timeout(REQUEST_DEADLINE, handle(stream, state)).await {
                         Err(_) => warn!("worker request timed out"),
                         Ok(Err(_)) => warn!("worker response write failed"),
                         Ok(Ok(())) => (),

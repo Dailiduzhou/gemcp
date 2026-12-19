@@ -8,6 +8,27 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const VERSION: u64 = 1;
 pub const MAX_CONNECTIONS: usize = 8;
 
+/// Bound human-readable output independently of the JSON frame limit.
+pub fn truncate_text(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    let mut end = text.floor_char_boundary(limit);
+    loop {
+        let suffix = format!("\n[truncated: {} bytes omitted]", text.len() - end);
+        if end + suffix.len() <= limit {
+            text.truncate(end);
+            text.push_str(&suffix);
+            return true;
+        }
+        if end == 0 {
+            text.clear();
+            return true;
+        }
+        end = text.floor_char_boundary(limit.saturating_sub(suffix.len()));
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Request {
     pub v: u64,

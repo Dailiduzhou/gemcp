@@ -18,14 +18,14 @@ use actix_web::{
 };
 use config::Config;
 use gateway::{AppFactory, worker::WorkerClient};
-use gateway::{build_app, ping::PingService};
+use gateway::{build_app, tools::GemcpService};
 use key::KeyStore;
 use rmcp::ServerHandler;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::TempDir;
@@ -47,6 +47,9 @@ fn gateway_config(dir: &Path, limit: u32) -> Config {
         forbidden_targets: Vec::new(),
         isolation_check_secs: 30,
         max_body_bytes: MAX_BODY,
+        max_output_bytes: 32768,
+        workspace_dir: dir.into(),
+        cache_dir: dir.join("cache"),
     }
 }
 
@@ -169,7 +172,7 @@ async fn initialize_negotiates_supported_handshakes() {
         assert!(result["capabilities"]["tools"].is_object());
         let version = result["protocolVersion"].as_str().unwrap();
         assert!(
-            PingService::new()
+            GemcpService::new(None, 32768)
                 .supported_protocol_versions()
                 .iter()
                 .any(|v| v.as_str() == version)
@@ -195,13 +198,68 @@ async fn initialize_negotiates_supported_handshakes() {
 
 #[actix_web::test]
 #[serial_test::parallel]
-async fn only_ping_is_advertised_and_arguments_are_ignored() {
+async fn tool_schemas_annotations_and_local_behavior() {
     let (_dir, path, send) = setup(120).await;
     let body = rpc(send(list(&path)).await, 2).await;
     let result = &body["result"];
     assert!(result.get("nextCursor").is_none());
     let tools = result["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 7);
+    for (tool, (name, properties, required)) in tools.iter().zip([
+        ("ping", "", ""),
+        ("workspace_snapshot", "path", ""),
+        ("list_files", "glob limit path", ""),
+        ("search_code", "context_lines path query regex", "query"),
+        ("read_files", "files", "files"),
+        ("write_file", "content mode path", "path content mode"),
+        ("edit_file", "edits expected_hash path", "path edits"),
+    ]) {
+        assert_eq!(tool["name"], name);
+        let read_only = !matches!(name, "write_file" | "edit_file");
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":false})
+        );
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        let mut keys: Vec<_> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys.join(" "), properties);
+        let required: Vec<_> = required.split_whitespace().collect();
+        assert_eq!(
+            schema.get("required").cloned().unwrap_or(json!([])),
+            json!(required)
+        );
+    }
+    assert_eq!(
+        tools[2]["inputSchema"]["properties"]["limit"]["maximum"],
+        1000
+    );
+    assert_eq!(
+        tools[3]["inputSchema"]["properties"]["context_lines"]["maximum"],
+        5
+    );
+    assert_eq!(
+        tools[5]["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["create", "overwrite", "append"])
+    );
+    for (i, name, max, required) in [
+        (4, "files", 10, json!(["path"])),
+        (6, "edits", 50, json!(["old_text", "new_text"])),
+    ] {
+        let array = &tools[i]["inputSchema"]["properties"][name];
+        assert_eq!(array["type"], "array");
+        assert_eq!(array["minItems"], 1);
+        assert_eq!(array["maxItems"], max);
+        assert_eq!(array["items"]["additionalProperties"], false);
+        assert_eq!(array["items"]["required"], required);
+    }
     let tool = &tools[0];
     assert_eq!(tool["name"], "ping");
     assert!(tool["description"].as_str().unwrap().contains("pong"));
@@ -215,6 +273,141 @@ async fn only_ping_is_advertised_and_arguments_are_ignored() {
     );
     assert_pong(send(ping(&path)).await).await;
     assert_pong(send(call(&path, "ping", json!({"x":1}))).await).await;
+    let body = rpc(send(call(&path, "list_files", json!({}))).await, 3).await;
+    assert_eq!(body["result"]["isError"], true);
+    assert_eq!(
+        body["result"]["content"][0]["text"],
+        "sandbox unavailable: worker not configured"
+    );
+}
+
+#[actix_web::test]
+#[serial_test::parallel]
+async fn workspace_tools_round_trip_over_mcp_and_unix_frames() {
+    let auth = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut cfg = gateway_config(auth.path(), 120);
+    cfg.max_output_bytes = 1024;
+    let keys = Arc::new(KeyStore::ensure(auth.path()).unwrap());
+    let endpoint = format!("/mcp/{}", KeyStore::show(auth.path()).unwrap());
+    let state = worker::WorkerState::new(&gateway_config(workspace.path(), 120));
+    let mut client = WorkerClient::new("unused".into(), Duration::from_secs(5));
+    client.connector = Some(Box::new(move || {
+        let (client, stream) = UnixStream::pair()?;
+        let state = state.clone();
+        tokio::spawn(async move { worker::handle(stream, state).await.unwrap() });
+        Ok(client)
+    }));
+    let factory = AppFactory::with_worker(&cfg, keys, Some(Arc::new(client)));
+    let app = test::init_service(factory.build()).await;
+    let invoke = async |name: &str, args: Value| {
+        let req = call(&endpoint, name, args).to_request();
+        let body = rpc(test::call_service(&app, req).await, 3).await;
+        assert!(body.get("error").is_none(), "{body}");
+        body["result"].clone()
+    };
+    let write = invoke(
+        "write_file",
+        json!({"path":"a","mode":"create","content":"one\ntwo\n"}),
+    )
+    .await;
+    assert_ne!(write["isError"], true);
+    let read = invoke("read_files", json!({"files":[{"path":"a"}]})).await;
+    let hash = &read["structuredContent"]["files"][0]["hash"];
+    assert!(hash.as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(hash, &write["structuredContent"]["hash"]);
+    let edit = invoke(
+        "edit_file",
+        json!({"path":"a","expected_hash":hash,"edits":[{"old_text":"one","new_text":"first"}]}),
+    )
+    .await;
+    assert!(
+        edit["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("+first")
+    );
+    assert_eq!(
+        invoke("list_files", json!({})).await["structuredContent"]["entries"],
+        json!(["a"])
+    );
+    let search = invoke("search_code", json!({"query":"first"})).await;
+    assert_eq!(
+        search["structuredContent"]["matches"][0],
+        json!({"path":"a","line":1,"text":"first"})
+    );
+    std::fs::write(workspace.path().join("a"), "界".repeat(2000)).unwrap();
+    let read = invoke(
+        "read_files",
+        json!({"files":[{"path":"a"}],"max_output_bytes":1048576}),
+    )
+    .await;
+    assert_eq!(read["structuredContent"]["truncated"], true);
+    let text = read["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 1024 && text.contains("[truncated]"));
+    let bad = invoke("list_files", json!({"limit":0})).await;
+    assert_eq!(bad["isError"], true);
+    assert!(
+        bad["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("error (invalid_arguments): ")
+    );
+}
+
+#[actix_web::test]
+#[serial_test::parallel]
+async fn gateway_bounds_untrusted_worker_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = gateway_config(dir.path(), 120);
+    cfg.max_output_bytes = 1024;
+    let keys = Arc::new(KeyStore::ensure(dir.path()).unwrap());
+    let path = format!("/mcp/{}", KeyStore::show(dir.path()).unwrap());
+    let mut client = WorkerClient::new("unused".into(), Duration::from_secs(3));
+    client.connector = Some(Box::new(|| {
+        let (client, mut stream) = UnixStream::pair()?;
+        tokio::spawn(async move {
+            let frame = protocol::read_frame(&mut stream, 1024).await.unwrap();
+            let req = protocol::decode_request(&frame).unwrap();
+            assert_eq!(req.args["max_output_bytes"], 1024);
+            let result = match req.op.as_str() {
+                "list_files" => {
+                    json!({"ok":true,"text":"界".repeat(1000),"structured":{"test":true}})
+                }
+                "read_files" => {
+                    json!({"ok":false,"error":{"code":"Invalid\nCode","message":format!("a\u{1}b\n\t{}","x".repeat(600))}})
+                }
+                _ => json!({"text":123}),
+            };
+            let reply = protocol::Response::success(req.id, result);
+            protocol::write_frame(&mut stream, &serde_json::to_vec(&reply).unwrap())
+                .await
+                .unwrap();
+        });
+        Ok(client)
+    }));
+    let factory = AppFactory::with_worker(&cfg, keys, Some(Arc::new(client)));
+    let app = test::init_service(factory.build()).await;
+    let send = async |name: &str| {
+        test::call_service(
+            &app,
+            call(&path, name, json!({"max_output_bytes":999999})).to_request(),
+        )
+        .await
+    };
+    let good = rpc(send("list_files").await, 3).await;
+    let text = good["result"]["content"][0]["text"].as_str().unwrap();
+    let (prefix, suffix) = text.split_once("\n[truncated: ").unwrap();
+    assert!(text.len() <= 1024 && prefix.chars().all(|c| c == '界'));
+    assert_eq!(suffix, format!("{} bytes omitted]", 3000 - prefix.len()));
+    assert_eq!(good["result"]["structuredContent"]["test"], true);
+    let failure = rpc(send("read_files").await, 3).await;
+    assert_eq!(failure["result"]["isError"], true);
+    assert_eq!(
+        failure["result"]["content"][0]["text"],
+        format!("error (error): ab\n\t{}", "x".repeat(495))
+    );
+    assert_unavailable(send("search_code").await, "protocol").await;
 }
 
 #[actix_web::test]
@@ -440,6 +633,7 @@ async fn ping_uses_the_worker_and_fails_when_it_stops() {
     let mut sandbox = gateway_config(socket_dir.path(), 120);
     sandbox.worker_socket = Some(socket.clone());
     sandbox.forbidden_targets = vec![([127, 0, 0, 1], 1).into()];
+    let running = worker::WorkerState::new(&sandbox);
     let task = tokio::spawn(worker::run(sandbox));
     tokio::time::timeout(Duration::from_secs(3), async {
         while !socket.exists() && !task.is_finished() {
@@ -449,7 +643,6 @@ async fn ping_uses_the_worker_and_fails_when_it_stops() {
     .await
     .unwrap();
 
-    let running = Arc::new(AtomicBool::new(true));
     let (factory, task) = if task.is_finished() {
         match task.await.unwrap() {
             Err(worker::WorkerError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -462,7 +655,7 @@ async fn ping_uses_the_worker_and_fails_when_it_stops() {
         client.connector = Some(Box::new(move || {
             let (client, stream) = UnixStream::pair()?;
             let isolated = isolated.clone();
-            tokio::spawn(async move { worker::handle(stream, &isolated).await.unwrap() });
+            tokio::spawn(async move { worker::handle(stream, isolated).await.unwrap() });
             Ok(client)
         }));
         (
@@ -478,7 +671,9 @@ async fn ping_uses_the_worker_and_fails_when_it_stops() {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     } else {
-        running.store(false, std::sync::atomic::Ordering::Release);
+        running
+            .isolated
+            .store(false, std::sync::atomic::Ordering::Release);
     }
     assert_unavailable(
         test::call_service(&app, ping(&path).to_request()).await,

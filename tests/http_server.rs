@@ -47,6 +47,9 @@ fn factory(dir: &Path, limit: u32) -> AppFactory {
         forbidden_targets: Vec::new(),
         isolation_check_secs: 30,
         max_body_bytes: 65536,
+        max_output_bytes: 32768,
+        workspace_dir: dir.into(),
+        cache_dir: dir.join("cache"),
     };
     AppFactory::new(&cfg, Arc::new(KeyStore::ensure(dir).unwrap()))
 }
