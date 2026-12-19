@@ -18,7 +18,7 @@ docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:0.2
 docker save -o gemcp-images.tar gemcp-gateway:0.2.0 gemcp-sandbox:0.2.0
 ```
 
-沙箱镜像自带 Bash、Git、rg、fd、curl、Python 3、Rust（含 clippy、rustfmt）、clang/LLVM/lld 14、libclang 和 uv；Rust 默认用 clang + lld 链接，cargo 与 uv 的缓存写入可重建的 `data/cache`。Debian 官方源不稳定时加 `--build-arg DEBIAN_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/debian`，构建完成后镜像内的 apt 源会恢复默认。
+沙箱镜像自带 Bash、Git、rg、fd、curl、Python 3、Rust（含 clippy、rustfmt）、clang/LLVM/lld 14、libclang 和 uv；Rust 默认用 clang + lld 链接，cargo 与 uv 的缓存写入可重建的 `data/cache`。Debian 官方源不稳定时加 `--build-arg DEBIAN_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/debian`，构建完成后镜像内的 apt 源会恢复默认。服务器访问 crates.io 不通时，加 `--build-arg CARGO_REGISTRY_MIRROR=<cargo 稀疏镜像源>`，沙箱首次启动会把镜像源写入 `/cache/cargo/config.toml`；已有该文件时不会被覆盖。
 
 ### 配置服务器
 
