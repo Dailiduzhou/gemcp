@@ -15,7 +15,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use super::files::{
+use super::tool::{
     Error::{self, *},
     Result,
 };
@@ -141,6 +141,22 @@ impl Workspace {
                 continue;
             }
             dir = open_at(&dir, &component(name.as_bytes())?, libc::O_DIRECTORY)?;
+        }
+        Ok(dir)
+    }
+
+    /// Keep the directory pinned through fchdir in the child. No component
+    /// may redirect the command, even to a different workspace directory.
+    pub fn command_dir(&self, path: &str) -> Result<File> {
+        let path = relative(path)?;
+        let mut dir = self.dir.try_clone()?;
+        for name in Path::new(&path).iter() {
+            let name = component(name.as_bytes())?;
+            match stat_at(&dir, &name)?.st_mode & libc::S_IFMT {
+                libc::S_IFLNK => return Err(OutsideWorkspace),
+                libc::S_IFDIR => dir = open_at(&dir, &name, libc::O_DIRECTORY)?,
+                _ => return Err(InvalidArguments),
+            }
         }
         Ok(dir)
     }

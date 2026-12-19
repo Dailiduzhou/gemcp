@@ -48,6 +48,9 @@ fn factory(dir: &Path, limit: u32) -> AppFactory {
         isolation_check_secs: 30,
         max_body_bytes: 65536,
         max_output_bytes: 32768,
+        max_jobs: 2,
+        command_wait_secs: 5,
+        command_timeout_secs: 600,
         workspace_dir: dir.into(),
         cache_dir: dir.join("cache"),
     };

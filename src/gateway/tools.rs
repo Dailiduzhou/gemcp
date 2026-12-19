@@ -27,23 +27,27 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 }
 
 fn tools() -> Vec<Tool> {
-    let tool = |name: &'static str, description: &'static str, input, read_only: bool| {
-        Tool::new(name, description, object(input)).with_annotations(
-            ToolAnnotations::new()
-                .read_only(read_only)
-                .destructive(!read_only)
-                .open_world(false),
-        )
+    let tool = |name: &'static str, description: &'static str, input, hints: &ToolAnnotations| {
+        Tool::new(name, description, object(input)).with_annotations(hints.clone())
     };
-    let path = json!({"type":"string","minLength":1});
+    let read = ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .open_world(false);
+    let write = ToolAnnotations::new()
+        .read_only(false)
+        .destructive(true)
+        .open_world(false);
+    let command = write.clone().open_world(true);
+    let nonempty = json!({"type":"string","minLength":1});
     let string = json!({"type":"string"});
     let line = json!({"type":"integer","minimum":1,"maximum":1000000000});
     let file = schema(
-        json!({"path":path,"start_line":line,"end_line":line}),
+        json!({"path":nonempty,"start_line":line,"end_line":line}),
         &["path"],
     );
     let edit = schema(
-        json!({"old_text":{"type":"string","minLength":1},"new_text":string}),
+        json!({"old_text":nonempty,"new_text":string}),
         &["old_text", "new_text"],
     );
     vec![
@@ -51,32 +55,32 @@ fn tools() -> Vec<Tool> {
             "ping",
             "Health check: returns the text `pong`. Takes no arguments.",
             schema(json!({}), &[]),
-            true,
+            &read,
         ),
         tool(
             "workspace_snapshot",
             "Show project structure, key file sizes, Git status and tool versions.",
-            schema(json!({"path":path}), &[]),
-            true,
+            schema(json!({"path":nonempty}), &[]),
+            &read,
         ),
         tool(
             "list_files",
             "List workspace-relative files matching an optional glob.",
             schema(
-                json!({"path":path,"glob":string,"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200}}),
+                json!({"path":nonempty,"glob":string,"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200}}),
                 &[],
             ),
-            true,
+            &read,
         ),
         tool(
             "search_code",
             "Search text files for a literal string or regular expression.",
             schema(
-                json!({"query":{"type":"string","minLength":1},"path":path,"regex":{"type":"boolean","default":false},
+                json!({"query":nonempty,"path":nonempty,"regex":{"type":"boolean","default":false},
                 "context_lines":{"type":"integer","minimum":0,"maximum":5,"default":0}}),
                 &["query"],
             ),
-            true,
+            &read,
         ),
         tool(
             "read_files",
@@ -85,25 +89,50 @@ fn tools() -> Vec<Tool> {
                 json!({"files":{"type":"array","minItems":1,"maxItems":10,"items":file}}),
                 &["files"],
             ),
-            true,
+            &read,
         ),
         tool(
             "write_file",
             "Create, overwrite or append to a workspace file.",
             schema(
-                json!({"path":path,"content":string,"mode":{"type":"string","enum":["create","overwrite","append"]}}),
+                json!({"path":nonempty,"content":string,"mode":{"type":"string","enum":["create","overwrite","append"]}}),
                 &["path", "content", "mode"],
             ),
-            false,
+            &write,
         ),
         tool(
             "edit_file",
             "Apply unique, non-overlapping replacements to one file and return a unified diff.",
             schema(
-                json!({"path":path,"edits":{"type":"array","minItems":1,"maxItems":50,"items":edit},"expected_hash":string}),
+                json!({"path":nonempty,"edits":{"type":"array","minItems":1,"maxItems":50,"items":edit},"expected_hash":string}),
                 &["path", "edits"],
             ),
-            false,
+            &write,
+        ),
+        tool(
+            "exec_command",
+            "Run Bash in a workspace directory. Use job_status to continue reading output or check a running command.",
+            schema(
+                json!({"command":nonempty,"cwd":nonempty,"background":{"type":"boolean","default":false},
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":1800}}),
+                &["command"],
+            ),
+            &command,
+        ),
+        tool(
+            "job_status",
+            "Check a command and read combined output from the previous next_cursor byte offset.",
+            schema(
+                json!({"job_id":nonempty,"cursor":{"oneOf":[{"type":"string","pattern":"^[0-9]+$"},{"type":"integer","minimum":0}]}}),
+                &["job_id"],
+            ),
+            &read,
+        ),
+        tool(
+            "job_cancel",
+            "Stop a running command and its process group, then return its status.",
+            schema(json!({"job_id":nonempty}), &["job_id"]),
+            &write,
         ),
     ]
 }
@@ -195,6 +224,9 @@ impl ServerHandler for GemcpService {
                 | "read_files"
                 | "write_file"
                 | "edit_file"
+                | "exec_command"
+                | "job_status"
+                | "job_cancel"
         ) {
             tracing::info!(name = "[redacted]", "tool_called");
             // Match rmcp's ToolRouter for an unregistered tool.

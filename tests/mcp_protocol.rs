@@ -48,6 +48,9 @@ fn gateway_config(dir: &Path, limit: u32) -> Config {
         isolation_check_secs: 30,
         max_body_bytes: MAX_BODY,
         max_output_bytes: 32768,
+        max_jobs: 2,
+        command_wait_secs: 1,
+        command_timeout_secs: 10,
         workspace_dir: dir.into(),
         cache_dir: dir.join("cache"),
     }
@@ -204,7 +207,7 @@ async fn tool_schemas_annotations_and_local_behavior() {
     let result = &body["result"];
     assert!(result.get("nextCursor").is_none());
     let tools = result["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
     for (tool, (name, properties, required)) in tools.iter().zip([
         ("ping", "", ""),
         ("workspace_snapshot", "path", ""),
@@ -213,12 +216,22 @@ async fn tool_schemas_annotations_and_local_behavior() {
         ("read_files", "files", "files"),
         ("write_file", "content mode path", "path content mode"),
         ("edit_file", "edits expected_hash path", "path edits"),
+        (
+            "exec_command",
+            "background command cwd timeout_secs",
+            "command",
+        ),
+        ("job_status", "cursor job_id", "job_id"),
+        ("job_cancel", "job_id", "job_id"),
     ]) {
         assert_eq!(tool["name"], name);
-        let read_only = !matches!(name, "write_file" | "edit_file");
+        let read_only = !matches!(
+            name,
+            "write_file" | "edit_file" | "exec_command" | "job_cancel"
+        );
         assert_eq!(
             tool["annotations"],
-            json!({"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":false})
+            json!({"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":name=="exec_command"})
         );
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -260,6 +273,24 @@ async fn tool_schemas_annotations_and_local_behavior() {
         assert_eq!(array["items"]["additionalProperties"], false);
         assert_eq!(array["items"]["required"], required);
     }
+    let nonempty = json!({"type":"string","minLength":1});
+    assert_eq!(
+        tools[7]["inputSchema"]["properties"],
+        json!({
+            "command":nonempty, "cwd":nonempty, "background":{"type":"boolean","default":false},
+            "timeout_secs":{"type":"integer","minimum":1,"maximum":1800}
+        })
+    );
+    assert_eq!(
+        tools[8]["inputSchema"]["properties"],
+        json!({
+            "job_id":nonempty, "cursor":{"oneOf":[{"type":"string","pattern":"^[0-9]+$"},{"type":"integer","minimum":0}]}
+        })
+    );
+    assert_eq!(
+        tools[9]["inputSchema"]["properties"],
+        json!({"job_id":nonempty})
+    );
     let tool = &tools[0];
     assert_eq!(tool["name"], "ping");
     assert!(tool["description"].as_str().unwrap().contains("pong"));
@@ -345,6 +376,52 @@ async fn workspace_tools_round_trip_over_mcp_and_unix_frames() {
     assert_eq!(read["structuredContent"]["truncated"], true);
     let text = read["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 1024 && text.contains("[truncated]"));
+    let exec = invoke(
+        "exec_command",
+        json!({"command":"cat a; exec sleep 10", "background":true}),
+    )
+    .await;
+    let job = &exec["structuredContent"];
+    assert_eq!(job["status"], "running");
+    let id = &job["job_id"];
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let result = invoke(
+                "job_status",
+                json!({"job_id":id, "cursor":"0", "max_output_bytes":1048576}),
+            )
+            .await;
+            assert_ne!(result["isError"], true);
+            if !result["structuredContent"]["output"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+            {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let data = &status["structuredContent"];
+    let output = data["output"].as_str().unwrap();
+    let text = status["content"][0]["text"].as_str().unwrap();
+    assert_eq!(data["status"], "running");
+    assert_eq!(data["next_cursor"], output.len().to_string());
+    assert!(output.chars().all(|ch| ch == '界'));
+    assert!(text.len() <= 1024 && text.ends_with(output));
+    let cancel = invoke("job_cancel", json!({"job_id":id})).await;
+    assert_eq!(cancel["structuredContent"]["status"], "cancelled");
+    assert!(cancel["content"][0]["text"].as_str().unwrap().len() <= 1024);
+    let unknown = invoke("job_status", json!({"job_id":"missing"})).await;
+    assert_eq!(unknown["isError"], true);
+    assert!(
+        unknown["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_job")
+    );
     let bad = invoke("list_files", json!({"limit":0})).await;
     assert_eq!(bad["isError"], true);
     assert!(

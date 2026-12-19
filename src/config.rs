@@ -19,6 +19,9 @@ pub struct Config {
     pub rate_limit_per_minute: u32,
     pub max_body_bytes: usize,
     pub max_output_bytes: usize,
+    pub max_jobs: usize,
+    pub command_wait_secs: u64,
+    pub command_timeout_secs: u64,
     pub workspace_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub worker_socket: Option<PathBuf>,
@@ -87,6 +90,9 @@ impl Config {
                 "GEMCP_WORKER_SOCKET" | "GEMCP_MAX_OUTPUT_BYTES" => mode != Mode::Key,
                 "GEMCP_WORKER_TIMEOUT_SECS" => mode == Mode::Serve,
                 "GEMCP_FORBIDDEN_TARGETS"
+                | "GEMCP_MAX_JOBS"
+                | "GEMCP_COMMAND_WAIT_SECS"
+                | "GEMCP_COMMAND_TIMEOUT_SECS"
                 | "GEMCP_ISOLATION_CHECK_SECS"
                 | "GEMCP_WORKSPACE_DIR"
                 | "GEMCP_CACHE_DIR" => mode == Mode::Worker,
@@ -138,6 +144,21 @@ impl Config {
             (1024..=1_048_576).contains(n)
         })?
         .unwrap_or(32_768);
+        let (value, name) = read("GEMCP_MAX_JOBS");
+        let max_jobs = parse(value, name, "an integer from 1 to 8", |n| {
+            (1..=8).contains(n)
+        })?
+        .unwrap_or(2);
+        let (value, name) = read("GEMCP_COMMAND_WAIT_SECS");
+        let command_wait_secs = parse(value, name, "an integer from 1 to 60", |n| {
+            (1..=60).contains(n)
+        })?
+        .unwrap_or(5);
+        let (value, name) = read("GEMCP_COMMAND_TIMEOUT_SECS");
+        let command_timeout_secs = parse(value, name, "an integer from 1 to 1800", |n| {
+            (1..=1800).contains(n)
+        })?
+        .unwrap_or(600);
         let directory = |name, default: &str| {
             let (value, variable) = read(name);
             let path = value.map(PathBuf::from).unwrap_or_else(|| default.into());
@@ -201,6 +222,9 @@ impl Config {
             rate_limit_per_minute,
             max_body_bytes,
             max_output_bytes,
+            max_jobs,
+            command_wait_secs,
+            command_timeout_secs,
             workspace_dir,
             cache_dir,
             worker_socket,
@@ -276,6 +300,9 @@ mod tests {
             );
         }
         let cfg = load(targets, "5").unwrap();
+        assert_eq!(cfg.max_jobs, 2);
+        assert_eq!(cfg.command_wait_secs, 5);
+        assert_eq!(cfg.command_timeout_secs, 600);
         assert_eq!(cfg.forbidden_targets.len(), 2);
         assert_eq!(cfg.workspace_dir, PathBuf::from("/workspace"));
         assert_eq!(cfg.cache_dir, PathBuf::from("/cache"));
@@ -290,7 +317,11 @@ mod tests {
         for mode in [Mode::Serve, Mode::Key] {
             let cfg = Config::from_vars(
                 |name| match name {
-                    "GEMCP_WORKSPACE_DIR" | "GEMCP_CACHE_DIR" => panic!("worker setting read"),
+                    "GEMCP_WORKSPACE_DIR"
+                    | "GEMCP_CACHE_DIR"
+                    | "GEMCP_MAX_JOBS"
+                    | "GEMCP_COMMAND_WAIT_SECS"
+                    | "GEMCP_COMMAND_TIMEOUT_SECS" => panic!("worker setting read"),
                     "GEMCP_DOMAIN" => Some("localhost".into()),
                     "GEMCP_MAX_OUTPUT_BYTES" if mode == Mode::Key => panic!("tool setting read"),
                     "GEMCP_MAX_OUTPUT_BYTES" => Some("1024".into()),
@@ -318,6 +349,38 @@ mod tests {
         assert_eq!(cfg.max_output_bytes, 1048576);
         assert_eq!(cfg.workspace_dir, PathBuf::from("work"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache"));
+    }
+
+    #[test]
+    fn worker_job_limits() {
+        for (name, max) in [
+            ("GEMCP_MAX_JOBS", 8),
+            ("GEMCP_COMMAND_WAIT_SECS", 60),
+            ("GEMCP_COMMAND_TIMEOUT_SECS", 1800),
+        ] {
+            let load = |value: &str| {
+                Config::from_vars(
+                    |key| match key {
+                        "GEMCP_FORBIDDEN_TARGETS" => Some("127.0.0.1:1".into()),
+                        _ if key == name => Some(value.into()),
+                        _ => None,
+                    },
+                    Mode::Worker,
+                )
+            };
+            for value in [1, max] {
+                let cfg = load(&value.to_string()).unwrap();
+                let actual = match name {
+                    "GEMCP_MAX_JOBS" => cfg.max_jobs as u64,
+                    "GEMCP_COMMAND_WAIT_SECS" => cfg.command_wait_secs,
+                    _ => cfg.command_timeout_secs,
+                };
+                assert_eq!(actual, value);
+            }
+            for value in ["0", "bad", &(max + 1).to_string()] {
+                assert_eq!(load(value).err().unwrap().variable, name);
+            }
+        }
     }
 
     #[test]

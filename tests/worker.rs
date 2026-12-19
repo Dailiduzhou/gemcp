@@ -50,6 +50,9 @@ fn settings(path: &Path, target: SocketAddr) -> Config {
         rate_limit_per_minute: 120,
         max_body_bytes: 65536,
         max_output_bytes: 32768,
+        max_jobs: 1,
+        command_wait_secs: 1,
+        command_timeout_secs: 10,
         workspace_dir: path.parent().unwrap().into(),
         cache_dir: path.parent().unwrap().join("cache"),
         worker_socket: Some(path.into()),
@@ -411,6 +414,12 @@ async fn sigterm_drains_and_unlinks_socket() {
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
             0o700
         );
+        let job = client
+            .call("exec_command", json!({"command":TREE, "background":true}))
+            .await
+            .unwrap();
+        assert_eq!(job["structured"]["status"], "running");
+        let pids = group_pids(dir.path()).await;
         let mut stream = client.connect().await.unwrap();
         sleep(Duration::from_millis(50)).await;
         assert!(
@@ -428,6 +437,7 @@ async fn sigterm_drains_and_unlinks_socket() {
         assert!(decode_response(&frame).unwrap().ok);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
+                group_gone(pids).await;
                 break status;
             }
             sleep(Duration::from_millis(10)).await;
@@ -479,6 +489,376 @@ impl Files {
         assert_eq!(result["error"]["code"], code, "{op}: {result}");
         assert!(!result["error"]["message"].as_str().unwrap().contains('/'));
     }
+
+    async fn finished(&self, job: &Value) -> Value {
+        timeout(LIMIT, async {
+            let mut data = job.clone();
+            while data["status"] == "running" {
+                sleep(Duration::from_millis(20)).await;
+                data = self
+                    .run("job_status", json!({"job_id":job["job_id"]}))
+                    .await["structured"]
+                    .take();
+            }
+            data
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn job_arguments_and_workspace_directory() {
+    use std::os::unix::fs::symlink;
+    let f = Files::new();
+    f.put("nested/file", "ok");
+    symlink("nested", f.dir.path().join("alias")).unwrap();
+    for args in [
+        json!({}),
+        json!({"command":""}),
+        json!({"command":"\0"}),
+        json!({"command":1}),
+        json!({"command":"true","extra":"x"}),
+        json!({"command":"true","background":1}),
+        json!({"command":"true","cwd":null}),
+        json!({"command":"true","cwd":""}),
+        json!({"command":"true","cwd":"nested/file"}),
+        json!({"command":"true","timeout_secs":0}),
+        json!({"command":"true","timeout_secs":1801}),
+        json!({"command":"true","timeout_secs":"1"}),
+    ] {
+        f.error("exec_command", args, "invalid_arguments").await;
+    }
+    for cwd in ["..", "/tmp", "alias", "alias/subdir"] {
+        f.error(
+            "exec_command",
+            json!({"command":"true","cwd":cwd}),
+            "outside_workspace",
+        )
+        .await;
+    }
+    f.error(
+        "exec_command",
+        json!({"command":"true","cwd":"missing"}),
+        "not_found",
+    )
+    .await;
+    for op in ["job_status", "job_cancel"] {
+        f.error(op, json!({"job_id":"missing"}), "unknown_job")
+            .await;
+        for args in [
+            json!({}),
+            json!({"job_id":""}),
+            json!({"job_id":1}),
+            json!({"job_id":"x","unknown":1}),
+        ] {
+            f.error(op, args, "invalid_arguments").await;
+        }
+    }
+    f.error(
+        "job_cancel",
+        json!({"job_id":"x","cursor":0}),
+        "invalid_arguments",
+    )
+    .await;
+    let r = f.run("exec_command", json!({"cwd":"nested","command":
+        "test ! -t 0 && ! read line && cat file && echo \"$HOME $TERM $PAGER $GIT_PAGER $CARGO_TERM_COLOR\""
+    })).await;
+    let job = &r["structured"];
+    assert_eq!(job["output"], "ok/tmp dumb cat cat never\n");
+    for cursor in [
+        json!("-1"),
+        json!(-1),
+        json!(false),
+        json!(null),
+        json!("+1"),
+        json!(""),
+        json!(0.5),
+        json!("18446744073709551616"),
+        json!(1000),
+    ] {
+        f.error(
+            "job_status",
+            json!({"job_id":job["job_id"],"cursor":cursor}),
+            "invalid_arguments",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn job_exit_codes_combined_output_and_idempotent_cancel() {
+    let f = Files::new();
+    let result = f
+        .run(
+            "exec_command",
+            json!({"command":"printf out; printf err >&2"}),
+        )
+        .await;
+    let job = &result["structured"];
+    assert_eq!(job["job_id"], "job_01");
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["exit_code"], 0);
+    assert!(matches!(job["output"].as_str(), Some("outerr" | "errout")));
+    assert_eq!(job["next_cursor"], "6");
+    assert_eq!(job["dropped_bytes"], 0);
+    assert!(result["text"].as_str().unwrap().contains("exit_code=0"));
+    let cancelled = f.run("job_cancel", json!({"job_id":job["job_id"]})).await;
+    assert_eq!(cancelled, result);
+    let end = f
+        .run("job_status", json!({"job_id":job["job_id"],"cursor":6}))
+        .await;
+    let mut expected = job.clone();
+    expected["output"] = json!("");
+    assert_eq!(end["structured"], expected);
+    let bad = f.run("exec_command", json!({"command":"exit 37"})).await;
+    assert_eq!(bad["structured"]["job_id"], "job_02");
+    assert_eq!(bad["structured"]["status"], "failed");
+    assert_eq!(bad["structured"]["exit_code"], 37);
+    let signal = f
+        .run("exec_command", json!({"command":"kill -TERM $$"}))
+        .await;
+    assert_eq!(signal["structured"]["status"], "failed");
+    assert_eq!(signal["structured"]["signal"], libc::SIGTERM);
+}
+
+#[tokio::test]
+async fn job_foreground_wait_continues_without_restarting() {
+    let f = Files::new();
+    let start = tokio::time::Instant::now();
+    let response = f.run("exec_command", json!({"command":
+        "echo started >> starts; printf before; while [ ! -f proceed ]; do sleep 0.05; done; printf after"
+    })).await;
+    let job = &response["structured"];
+    assert!(start.elapsed() >= Duration::from_millis(950));
+    assert_eq!(job["status"], "running");
+    assert_eq!(job["output"], "before");
+    f.error("exec_command", json!({"command":"true"}), "busy")
+        .await;
+    f.put("proceed", "");
+    let done = f.finished(job).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["output"], "beforeafter");
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("starts")).unwrap(),
+        "started\n"
+    );
+    let rest = f
+        .run(
+            "job_status",
+            json!({"job_id":job["job_id"],"cursor":job["next_cursor"]}),
+        )
+        .await;
+    assert_eq!(rest["structured"]["output"], "after");
+    assert_eq!(rest["structured"]["next_cursor"], "11");
+}
+
+// Let the shell exit on TERM while its descendant ignores it and holds
+// the output pipe open. The runner must still escalate for the whole group.
+const TREE: &str = "trap '' TERM; sleep 10 & pid=$!; trap - TERM; echo $$ $pid > pids; wait";
+
+async fn group_pids(dir: &Path) -> (i32, i32) {
+    timeout(LIMIT, async {
+        loop {
+            if let Ok(data) = fs::read_to_string(dir.join("pids"))
+                && let Some((leader, child)) = data.trim().split_once(' ')
+            {
+                return (leader.parse().unwrap(), child.parse().unwrap());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn group_gone((leader, child): (i32, i32)) {
+    for pid in [leader, child] {
+        assert!(pid > 1);
+        timeout(Duration::from_secs(1), async {
+            loop {
+                // SAFETY: signal zero only checks existence. Ignore a PID
+                // recycled into an unrelated group, and never signal it.
+                if unsafe { libc::kill(pid, 0) } < 0 {
+                    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                    break;
+                }
+                let group = unsafe { libc::getpgid(pid) };
+                if group > 0 && group != leader {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("command process still in group");
+    }
+}
+
+#[tokio::test]
+async fn job_background_busy_cancel_and_reuse() {
+    let f = Files::new();
+    let r = timeout(
+        Duration::from_millis(900),
+        f.run("exec_command", json!({"command":TREE,"background":true})),
+    )
+    .await
+    .unwrap();
+    let job = &r["structured"];
+    assert_eq!(job["status"], "running");
+    let pids = group_pids(f.dir.path()).await;
+    assert_eq!(unsafe { libc::getpgid(pids.1) }, pids.0);
+    f.error("exec_command", json!({"command":"true"}), "busy")
+        .await;
+    let result = f.run("job_cancel", json!({"job_id":job["job_id"]})).await;
+    assert_eq!(result["structured"]["status"], "cancelled");
+    assert_eq!(
+        f.run("exec_command", json!({"command":"true"})).await["structured"]["status"],
+        "completed"
+    );
+    group_gone(pids).await;
+}
+
+#[tokio::test]
+async fn job_timeout_kills_remaining_group() {
+    let f = Files::new();
+    let r = f
+        .run(
+            "exec_command",
+            json!({"command":TREE,"timeout_secs":1,"background":true}),
+        )
+        .await;
+    let pids = group_pids(f.dir.path()).await;
+    let done = f.finished(&r["structured"]).await;
+    assert_eq!(done["status"], "timed_out");
+    assert!(done["elapsed_ms"].as_u64().unwrap() >= 1000);
+    group_gone(pids).await;
+}
+
+#[tokio::test]
+async fn job_normal_exit_reaps_remaining_group() {
+    let f = Files::new();
+    let r = f
+        .run(
+            "exec_command",
+            json!({"command":"sleep 10 & echo $$ $! > pids; exit 0"}),
+        )
+        .await;
+    assert_eq!(r["structured"]["status"], "completed");
+    group_gone(group_pids(f.dir.path()).await).await;
+}
+
+#[tokio::test]
+async fn job_shutdown_stops_running_group() {
+    let local = Local::start();
+    let r = local
+        .client
+        .call("exec_command", json!({"command":TREE,"background":true}))
+        .await
+        .unwrap();
+    assert_eq!(r["structured"]["status"], "running");
+    let pids = group_pids(local.dir.path()).await;
+    local.shutdown().await;
+    group_gone(pids).await;
+}
+
+#[tokio::test]
+async fn job_tail_retention_gap_wrap_and_absolute_cursors() {
+    const CAP: u64 = 8 * 1024 * 1024;
+    const DROPPED: u64 = 9_000_000 - CAP;
+    let f = Files::new();
+    let r = f
+        .run(
+            "exec_command",
+            json!({
+                "command":"head -c 8999996 /dev/zero | LC_ALL=C tr '\\000' x; printf tail"
+            }),
+        )
+        .await;
+    let job = f.finished(&r["structured"]).await;
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["dropped_bytes"], DROPPED);
+    assert!(job.get("gap").is_none());
+    let id = &job["job_id"];
+    let chunk = job["output"].as_str().unwrap();
+    assert!(!chunk.is_empty() && chunk.bytes().all(|b| b == b'x'));
+    assert_eq!(
+        job["next_cursor"],
+        (DROPPED + chunk.len() as u64).to_string()
+    );
+    let old = f.run("job_status", json!({"job_id":id,"cursor":"0"})).await;
+    assert_eq!(old["structured"]["gap"], true);
+    assert_eq!(old["structured"]["dropped_bytes"], DROPPED);
+    assert_eq!(old["structured"]["output"], chunk);
+    assert_eq!(old["structured"]["next_cursor"], job["next_cursor"]);
+    let wrap = f
+        .run("job_status", json!({"job_id":id,"cursor":CAP - 5}))
+        .await;
+    assert_eq!(wrap["structured"]["output"], chunk);
+    let tail = f
+        .run("job_status", json!({"job_id":id,"cursor":8999991}))
+        .await;
+    assert_eq!(tail["structured"]["output"], "xxxxxtail");
+    assert_eq!(tail["structured"]["next_cursor"], "9000000");
+    f.error(
+        "job_status",
+        json!({"job_id":id,"cursor":9000001}),
+        "invalid_arguments",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn job_utf8_chunks_and_lossy_decoding_use_source_offsets() {
+    let f = Files::new();
+    let source = "界🍏".repeat(800);
+    f.put("stream", &source);
+    let mut r = f
+        .run(
+            "exec_command",
+            json!({"command":"cat stream","max_output_bytes":1024}),
+        )
+        .await;
+    let mut assembled = String::new();
+    loop {
+        let data = &r["structured"];
+        assert_eq!(data["status"], "completed");
+        assert_eq!(data["exit_code"], 0);
+        let chunk = data["output"].as_str().unwrap();
+        assert!(!chunk.contains(char::REPLACEMENT_CHARACTER));
+        assert!(r["text"].as_str().unwrap().ends_with(chunk));
+        assembled.push_str(chunk);
+        assert_eq!(data["next_cursor"], assembled.len().to_string());
+        if chunk.is_empty() {
+            break;
+        }
+        r = f.run("job_status", json!({"job_id":data["job_id"],"cursor":data["next_cursor"],"max_output_bytes":1024})).await;
+    }
+    assert_eq!(assembled, source);
+
+    let mut invalid = vec![0xff; 500];
+    invalid.extend_from_slice(b"end\xe2\x82");
+    f.put("stream", invalid);
+    let first = f
+        .run(
+            "exec_command",
+            json!({"command":"cat stream","max_output_bytes":1024}),
+        )
+        .await;
+    let data = &first["structured"];
+    let chunk = data["output"].as_str().unwrap();
+    assert_eq!(data["next_cursor"], chunk.chars().count().to_string());
+    let rest = f
+        .run(
+            "job_status",
+            json!({"job_id":data["job_id"],"cursor":data["next_cursor"]}),
+        )
+        .await;
+    assert_eq!(rest["structured"]["next_cursor"], "505");
+    assert_eq!(
+        format!("{chunk}{}", rest["structured"]["output"].as_str().unwrap()),
+        format!("{}end�", "�".repeat(500))
+    );
 }
 
 #[tokio::test]

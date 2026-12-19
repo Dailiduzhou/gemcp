@@ -1,5 +1,7 @@
 mod files;
 pub mod isolation;
+mod jobs;
+mod tool;
 mod workspace;
 
 use std::{
@@ -42,6 +44,7 @@ pub(crate) struct WorkerState {
     workspace: Option<workspace::Workspace>,
     max_output_bytes: usize,
     writes: Arc<tokio::sync::Mutex<()>>,
+    jobs: Arc<jobs::JobManager>,
 }
 
 impl WorkerState {
@@ -53,6 +56,7 @@ impl WorkerState {
             workspace: workspace::Workspace::new(&cfg.workspace_dir).ok(),
             max_output_bytes: cfg.max_output_bytes,
             writes: Arc::default(),
+            jobs: jobs::JobManager::new(cfg),
         })
     }
 }
@@ -69,6 +73,16 @@ async fn dispatch(request: Request, state: Arc<WorkerState>) -> Response {
         }
         "workspace_snapshot" | "list_files" | "search_code" | "read_files" | "write_file"
         | "edit_file" => files::execute(state, request.op, request.args).await,
+        "exec_command" | "job_status" | "job_cancel" => state
+            .jobs
+            .execute(
+                state.workspace.as_ref(),
+                &request.op,
+                request.args,
+                state.max_output_bytes,
+            )
+            .await
+            .unwrap_or_else(tool::Error::response),
         _ => return Response::failure(Some(request.id), ErrorCode::UnknownOp),
     };
     Response::success(request.id, result)
@@ -189,22 +203,28 @@ pub(crate) async fn serve<
     let mut monitor = JoinSet::new();
     let monitored = state.clone();
     monitor.spawn(async move { isolation::monitor(&monitored.isolated, period, check).await });
+    let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+    let deadline = REQUEST_DEADLINE.max(state.jobs.wait + Duration::from_secs(5));
     let mut tasks = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            signal = &mut shutdown => { signal?; break; }
-            _ = monitor.join_next() => return Err(WorkerError::Isolation),
+            signal = &mut shutdown => break signal.map_err(WorkerError::Io),
+            _ = monitor.join_next() => break Err(WorkerError::Isolation),
+            _ = cleanup.tick() => state.jobs.cleanup(),
             Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
             stream = accept() => {
-                let stream = stream?;
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(error) => break Err(error.into()),
+                };
                 if tasks.len() == MAX_CONNECTIONS {
                     drop(stream);
                     continue;
                 }
                 let state = state.clone();
                 tasks.spawn(async move {
-                    match timeout(REQUEST_DEADLINE, handle(stream, state)).await {
+                    match timeout(deadline, handle(stream, state)).await {
                         Err(_) => warn!("worker request timed out"),
                         Ok(Err(_)) => warn!("worker response write failed"),
                         Ok(Ok(())) => (),
@@ -212,7 +232,9 @@ pub(crate) async fn serve<
                 });
             }
         }
-    }
+    };
+    state.jobs.shutdown().await;
+    result?;
     while !tasks.is_empty() {
         tokio::select! {
             _ = monitor.join_next() => return Err(WorkerError::Isolation),
