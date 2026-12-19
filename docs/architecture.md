@@ -4,7 +4,7 @@
 
 ## 当前调用链
 
-Gemini Web 通过 `https://<公网域名>/mcp/<key>` 调用网关。目前唯一公开的 MCP 工具是 `ping`。
+Gemini Web 通过 `https://<公网域名>/mcp/<key>` 调用网关。网关列出 `ping` 和 [10 个 M4 工具](tools.md)。
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,8 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 
 - 现有 Caddy 终止 HTTPS，保留 Host 和路径。网关通过 Actix Web、`rmcp` 和 `rmcp-actix-web` 提供无状态 Streamable HTTP，处理初始化、通知、工具枚举和调用。
 - 网关只接入反代网络，Worker 只接入沙箱网络。两者只共享 `data/run`。网关连接 `/run/gemcp/worker.sock`，每次连接传递一对带长度前缀的 JSON 请求和响应，校验版本、请求 ID 和帧大小。
-- Compose 下由 Worker 返回 `pong`。Worker 不可用或处于隔离状态时，网关报告工具错误。仅在未配置 `GEMCP_WORKER_SOCKET` 的独立网关模式下，网关自行响应 `ping`。
+- Compose 下由 Worker 返回 `pong`。Worker 不可用或处于隔离状态时，网关报告工具错误。未配置 `GEMCP_WORKER_SOCKET` 时，网关自行响应 `ping`，其余工具仍需 Worker。
+- 网关向 Worker 传递工具文本预算（默认 32 KiB），Worker 据此生成结果，未指定时采用自身配置。网关返回前再次限制文本长度。任务表、并发控制和临时日志由 Worker 管理，网关重启不清空任务。
 
 ## 代码组织与命令
 
@@ -33,7 +34,13 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 | --- | --- |
 | `src/main.rs` | 分派 `serve`（默认）、`worker`、`probe-isolation`、`key show`、`key rotate` 和 `healthcheck` |
 | `src/gateway/` | HTTP 与 MCP 服务、认证、限速、健康检查、工具注册和 Worker 客户端 |
-| `src/worker/` | Unix 套接字服务、出站隔离探测、内部操作 `ping` 和 `info` |
+| `src/gateway/tools.rs` | 定义 11 个工具的参数和标注，转发调用，转换结果和错误 |
+| `src/worker/` | Unix 套接字服务、出站隔离探测、请求分派与共享状态 |
+| `src/worker/files.rs` | 快照、列表、搜索、分段读取、写入和批量编辑 |
+| `src/worker/workspace.rs` | 路径校验、目录遍历、基于文件描述符的访问与原子替换 |
+| `src/worker/jobs.rs` | Bash 进程组、任务生命周期、日志续读与淘汰 |
+| `src/worker/webfetch.rs` | 公网地址校验、逐跳抓取、字符解码和 HTML 正文提取 |
+| `src/worker/tool.rs` | 参数解析、统一错误码和结果封装 |
 | `src/protocol.rs` | 内部消息、帧编解码和协议错误 |
 | `src/key.rs`、`src/config.rs`、`src/error.rs` | 密钥管理、配置和错误处理 |
 
@@ -44,7 +51,7 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 | M1 接入 | 已完成 | 2026-12-19 本地协议、公网 HTTPS 和 Gemini Web 实际调用均通过 |
 | M2 OAuth | 已放弃 | M1 证实 Gemini 可直接使用带密钥的 URL，单用户部署长期采用静态路径密钥作为唯一正式认证方式 |
 | M3 沙箱 | 已实现，重启验收部分通过 | 真实 Docker 主机已验证网络、权限、运行期隔离与容器重启，待维护窗口验证 Docker 守护进程重启和整机重启 |
-| M4 工具 | 未开始 | [10 个工具](tools.md)、异步任务和输出上限 |
+| M4 工具 | 已实现并验证 | 2026-12-19 自动测试、宿主机端到端、本地双容器及真实服务器公网 HTTPS 验证通过 |
 | M5 发布 | 未开始 | [安装器和发布包](deployment.md)、CI、升级与恢复演练 |
 
 各项证据见[接入与验收](acceptance.md)和[交接说明](handoff.md)。

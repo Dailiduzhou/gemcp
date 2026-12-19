@@ -10,7 +10,7 @@
 | --- | --- |
 | 服务器 | 优先 Linux amd64，ARM64 待构建与实测。低配参考环境为 2 vCPU、1.7 GiB 内存、已有其他业务。 |
 | 容器 | Rootful Docker Engine、Compose v2、Docker 的 iptables 防火墙后端。首版不承诺支持原生 nftables 后端、Rootless、Docker Desktop 或 Podman。 |
-| 公网入口 | 已备案域名的独立子域名，例如 `mcp.example.com`。A 记录指向 ECS；只有 IPv6 端到端可用时才发布 AAAA 记录。 |
+| 公网入口 | 已备案域名的独立子域名，例如 `<公网域名>`。A 记录指向 ECS；只有 IPv6 端到端可用时才发布 AAAA 记录。 |
 | HTTPS | 现有 Caddy 负责证书和反代。按其签证方式放行必要端口，通常是 80/443。不要对公网开放 Gateway 的 8765。 |
 | 权限 | 管理员在宿主机执行安装与网络配置，容器内不授予 Docker 管理权。提前确认防火墙管理工具不会覆盖项目规则。 |
 
@@ -23,6 +23,8 @@ docker buildx build --platform linux/amd64 --target gateway -t gemcp-gateway:0.2
 docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:0.2.0 --load .
 docker save -o gemcp-images.tar gemcp-gateway:0.2.0 gemcp-sandbox:0.2.0
 ```
+
+沙箱构建可用 `GEMCP_FROM` 复用同版本网关二进制，用 `CARGO_REGISTRY_MIRROR` 指定稀疏索引。参数示例见[镜像构建说明](../README.md#构建和传输镜像)。
 
 把镜像包和 `deploy/` 下的部署文件传到服务器，保留已有的 `.env` 和 `data/`。在镜像包所在目录执行：
 
@@ -44,6 +46,12 @@ cp -n .env.example .env
 | `GEMCP_HOST_PUBLIC_IP` | 宿主机实际公网 IPv4 地址，包括经 NAT 映射的地址 |
 | `GEMCP_FORBIDDEN_TARGETS` | 用逗号分隔的 `IP:端口`，覆盖网桥网关、宿主机内网和公网地址、其他网络中已知开放的服务及两处云元数据地址，不支持域名 |
 | `GEMCP_WORKER_CONTAINER` | 与实际 Worker 容器名一致，供防火墙检查使用 |
+| `GEMCP_MAX_OUTPUT_BYTES` | 网关与 Worker 的工具文本预算，默认 32768 字节，范围 1024–1048576 |
+| `GEMCP_MAX_JOBS` | Worker 并发命令数，默认 2，范围 1–8 |
+| `GEMCP_COMMAND_WAIT_SECS` | 前台等待时间，默认 5 秒，范围 1–60 秒，超过后返回任务 ID |
+| `GEMCP_COMMAND_TIMEOUT_SECS` | 命令默认期限为 600 秒，范围 1–1800 秒，单次可用 `timeout_secs` 指定 |
+
+以上最后四项均有 Compose 默认值。升级时更新 `compose.yaml`，已有 `.env` 无需新增必填项。
 
 在 `deploy/` 下先创建目录、容器和网络，核对并应用出站规则后再启动。
 
@@ -74,7 +82,7 @@ scripts/mcp-smoke.sh "$endpoint"
 unset endpoint
 ```
 
-五步通过后，在 Gemini Developer Mode 创建连接，填写 `https://<公网域名>/mcp/<key>`，实际调用 `ping` 并对照[验收记录](acceptance.md)。
+五步通过（含核对 11 个工具名和调用 `ping`）后，在 Gemini Developer Mode 创建连接，填写 `https://<公网域名>/mcp/<key>`，实际调用 `ping` 并对照[验收记录](acceptance.md)。
 
 ## 5. 日常运维与资源限制
 
@@ -89,7 +97,9 @@ unset endpoint
 | 内存与 Swap 合计上限 | 128 MiB | 1280 MiB |
 | PID 上限 | 64 | 256 |
 
-以上为 Compose 默认上限。实际可用 Swap 取决于宿主机。当前主机已验证无外部依赖的 Rust 编译和 uv 安装包，Cargo 拉取外部依赖仍超时，镜像源方案尚未验证。
+以上为 Compose 默认上限。实际可用 Swap 取决于宿主机。
+
+**Cargo 依赖拉取超时已通过镜像源解决。** 构建参数 `CARGO_REGISTRY_MIRROR` 写入镜像环境变量 `GEMCP_CARGO_MIRROR`。[入口脚本](../docker/sandbox-entrypoint.sh) 在配置缺失时生成 `/cache/cargo/config.toml`，不会覆盖缓存中已有的配置。本地沙箱已核对生成内容，真实服务器的 Worker 已通过 rsproxy 执行 `cargo add serde_json@1 && cargo fetch`。uv 0.14 可用，使用国内 PyPI 镜像更快。
 
 ## 6. M5 发布计划（未实现）
 
