@@ -207,7 +207,7 @@ async fn tool_schemas_annotations_and_local_behavior() {
     let result = &body["result"];
     assert!(result.get("nextCursor").is_none());
     let tools = result["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     for (tool, (name, properties, required)) in tools.iter().zip([
         ("ping", "", ""),
         ("workspace_snapshot", "path", ""),
@@ -223,6 +223,7 @@ async fn tool_schemas_annotations_and_local_behavior() {
         ),
         ("job_status", "cursor job_id", "job_id"),
         ("job_cancel", "job_id", "job_id"),
+        ("web_fetch", "url", "url"),
     ]) {
         assert_eq!(tool["name"], name);
         let read_only = !matches!(
@@ -231,7 +232,7 @@ async fn tool_schemas_annotations_and_local_behavior() {
         );
         assert_eq!(
             tool["annotations"],
-            json!({"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":name=="exec_command"})
+            json!({"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":matches!(name,"exec_command" | "web_fetch")})
         );
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -291,6 +292,10 @@ async fn tool_schemas_annotations_and_local_behavior() {
         tools[9]["inputSchema"]["properties"],
         json!({"job_id":nonempty})
     );
+    assert_eq!(
+        tools[10]["inputSchema"]["properties"],
+        json!({"url":{"type":"string","minLength":1,"format":"uri"}})
+    );
     let tool = &tools[0];
     assert_eq!(tool["name"], "ping");
     assert!(tool["description"].as_str().unwrap().contains("pong"));
@@ -304,12 +309,17 @@ async fn tool_schemas_annotations_and_local_behavior() {
     );
     assert_pong(send(ping(&path)).await).await;
     assert_pong(send(call(&path, "ping", json!({"x":1}))).await).await;
-    let body = rpc(send(call(&path, "list_files", json!({}))).await, 3).await;
-    assert_eq!(body["result"]["isError"], true);
-    assert_eq!(
-        body["result"]["content"][0]["text"],
-        "sandbox unavailable: worker not configured"
-    );
+    for (name, args) in [
+        ("list_files", json!({})),
+        ("web_fetch", json!({"url":"https://example.test/"})),
+    ] {
+        let body = rpc(send(call(&path, name, args)).await, 3).await;
+        assert_eq!(body["result"]["isError"], true);
+        assert_eq!(
+            body["result"]["content"][0]["text"],
+            "sandbox unavailable: worker not configured"
+        );
+    }
 }
 
 #[actix_web::test]
@@ -337,6 +347,12 @@ async fn workspace_tools_round_trip_over_mcp_and_unix_frames() {
         assert!(body.get("error").is_none(), "{body}");
         body["result"].clone()
     };
+    let blocked = invoke("web_fetch", json!({"url":"https://203.0.113.1/private"})).await;
+    assert_eq!(blocked["isError"], true);
+    assert_eq!(
+        blocked["content"][0]["text"],
+        "error (blocked_target): target address is not public"
+    );
     let write = invoke(
         "write_file",
         json!({"path":"a","mode":"create","content":"one\ntwo\n"}),
@@ -451,7 +467,7 @@ async fn gateway_bounds_untrusted_worker_responses() {
                 "list_files" => {
                     json!({"ok":true,"text":"界".repeat(1000),"structured":{"test":true}})
                 }
-                "read_files" => {
+                "read_files" | "web_fetch" => {
                     json!({"ok":false,"error":{"code":"Invalid\nCode","message":format!("a\u{1}b\n\t{}","x".repeat(600))}})
                 }
                 _ => json!({"text":123}),
@@ -478,12 +494,14 @@ async fn gateway_bounds_untrusted_worker_responses() {
     assert!(text.len() <= 1024 && prefix.chars().all(|c| c == '界'));
     assert_eq!(suffix, format!("{} bytes omitted]", 3000 - prefix.len()));
     assert_eq!(good["result"]["structuredContent"]["test"], true);
-    let failure = rpc(send("read_files").await, 3).await;
-    assert_eq!(failure["result"]["isError"], true);
-    assert_eq!(
-        failure["result"]["content"][0]["text"],
-        format!("error (error): ab\n\t{}", "x".repeat(495))
-    );
+    for name in ["read_files", "web_fetch"] {
+        let failure = rpc(send(name).await, 3).await;
+        assert_eq!(failure["result"]["isError"], true);
+        assert_eq!(
+            failure["result"]["content"][0]["text"],
+            format!("error (error): ab\n\t{}", "x".repeat(495))
+        );
+    }
     assert_unavailable(send("search_code").await, "protocol").await;
 }
 
@@ -634,10 +652,17 @@ async fn trace_logging_excludes_credentials_headers_and_rpc_payloads() {
         403
     );
     let _ = send(call(&path, key, json!({}))).await;
+    let _ = send(call(
+        &path,
+        "web_fetch",
+        json!({"url":"https://example.test/web-secret"}),
+    ))
+    .await;
     logs.rewind().unwrap();
     let mut text = String::new();
     logs.read_to_string(&mut text).unwrap();
     assert!(text.contains("tool_called name=ping"));
+    assert!(text.contains("tool_called name=web_fetch"));
     assert!(text.contains("key rejected"));
     for forbidden in [
         key,
@@ -647,6 +672,7 @@ async fn trace_logging_excludes_credentials_headers_and_rpc_payloads() {
         "argument-secret",
         "token-secret",
         "header-secret",
+        "web-secret",
         "pong",
     ] {
         assert!(!text.contains(forbidden));

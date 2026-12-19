@@ -2,6 +2,7 @@ mod files;
 pub mod isolation;
 mod jobs;
 mod tool;
+mod webfetch;
 mod workspace;
 
 use std::{
@@ -45,6 +46,8 @@ pub(crate) struct WorkerState {
     max_output_bytes: usize,
     writes: Arc<tokio::sync::Mutex<()>>,
     jobs: Arc<jobs::JobManager>,
+    #[cfg(test)]
+    pub(crate) web_fixture: Option<(PathBuf, std::net::IpAddr)>,
 }
 
 impl WorkerState {
@@ -57,6 +60,8 @@ impl WorkerState {
             max_output_bytes: cfg.max_output_bytes,
             writes: Arc::default(),
             jobs: jobs::JobManager::new(cfg),
+            #[cfg(test)]
+            web_fixture: None,
         })
     }
 }
@@ -73,6 +78,9 @@ async fn dispatch(request: Request, state: Arc<WorkerState>) -> Response {
         }
         "workspace_snapshot" | "list_files" | "search_code" | "read_files" | "write_file"
         | "edit_file" => files::execute(state, request.op, request.args).await,
+        "web_fetch" => webfetch::execute(&state, request.args)
+            .await
+            .unwrap_or_else(tool::Error::response),
         "exec_command" | "job_status" | "job_cancel" => state
             .jobs
             .execute(

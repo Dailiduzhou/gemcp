@@ -30,7 +30,7 @@ pub struct Config {
     pub isolation_check_secs: u64,
 }
 
-fn valid_hostname(name: &str) -> bool {
+pub(crate) fn valid_hostname(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())

@@ -302,7 +302,7 @@ async fn wait_for_state(client: &WorkerClient, isolated: bool) {
                 Err(ClientError::Remote { code, message }) if !isolated => {
                     assert_eq!(code, "unavailable");
                     assert_eq!(message, "sandbox quarantined: isolation check failed");
-                    for op in ["info", "unknown"] {
+                    for op in ["info", "unknown", "web_fetch"] {
                         assert!(matches!(client.call(op,json!({})).await,
                             Err(ClientError::Remote {code, ..}) if code=="unavailable"));
                     }
@@ -504,6 +504,113 @@ impl Files {
         })
         .await
         .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn web_fetch_rejects_bad_arguments_and_non_public_literals() {
+    let f = Files::new();
+    for args in [
+        json!({}),
+        json!({"url":null}),
+        json!({"url":123}),
+        json!({"url":""}),
+        json!({"url":"http://203.0.113.1","method":"POST"}),
+        json!({"url":"http://203.0.113.1","max_output_bytes":-1}),
+        json!({"url":"http://203.0.113.1","max_output_bytes":null}),
+    ] {
+        f.error("web_fetch", args, "invalid_arguments").await;
+    }
+    for url in [
+        "not a URL",
+        "file:///private",
+        "https://user:secret@example.test/",
+        "http://example.test:8080/",
+    ] {
+        f.error("web_fetch", json!({"url":url}), "invalid_url")
+            .await;
+    }
+    for url in [
+        "http://203.0.113.1/",
+        "http://[::1]/",
+        "https://[::ffff:192.0.2.1]/",
+        "http://127.1/",
+    ] {
+        f.error("web_fetch", json!({"url":url}), "blocked_target")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn web_fetch_without_workspace_follows_pinned_redirect_and_limits_text() {
+    use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = settings(&dir.path().join("w"), address(&None));
+    cfg.workspace_dir = dir.path().join("missing");
+    let mut state = worker::WorkerState::new(&cfg);
+    let program = dir.path().join("fake-curl");
+    // Synthetic address immediately beyond TEST-NET-3, only given to the script.
+    let ip = Ipv4Addr::from_bits(Ipv4Addr::new(203, 0, 113, 255).to_bits() + 1);
+    fs::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+set -eu
+test "$1" = --disable
+while [ "$1" != -- ]; do
+    case "$1" in
+        -D) shift; headers=$1 ;;
+        --resolve) shift; pin=$1 ;;
+        --location|-L) exit 1 ;;
+    esac
+    shift
+done
+test "$pin" = "example.test:443:{ip}"
+case "$2" in
+    https://example.test/start)
+        printf 'HTTP/1.1 302 Found\r\nLocation: /end\r\nSet-Cookie: secret\r\n\r\n' > "$headers" ;;
+    https://example.test/end)
+        printf 'HTTP/2 200\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' > "$headers"
+        printf '<script>secret</script><p>A &amp; B</p><div>%s</div>' '{}' ;;
+    *) exit 1 ;;
+esac
+"#,
+            "界".repeat(600)
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut state).unwrap().web_fixture = Some((program, ip.into()));
+    let mut client = WorkerClient::new("unused".into(), LIMIT);
+    client.connector = Some(Box::new(move || {
+        let (client, stream) = UnixStream::pair()?;
+        let state = state.clone();
+        tokio::spawn(async move { worker::handle(stream, state).await.unwrap() });
+        Ok(client)
+    }));
+    for (args, clipped) in [
+        (
+            json!({"url":"https://example.test/start","max_output_bytes":1}),
+            true,
+        ),
+        (json!({"url":"https://example.test/start"}), false),
+    ] {
+        let result = client.call("web_fetch", args).await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let data = &result["structured"];
+        assert_eq!(data["url"], "https://example.test/start");
+        assert_eq!(data["final_url"], "https://example.test/end");
+        assert_eq!(data["status"], 200);
+        assert_eq!(data["redirects"], 1);
+        assert_eq!(data["content_type"], "text/html");
+        assert_eq!(data["truncated"], clipped);
+        assert!(data.get("text").is_none());
+        let text = result["text"].as_str().unwrap();
+        assert!(text.starts_with("source: https://example.test/end\n"));
+        assert!(text.contains("[untrusted web content]\n---\nA & B"));
+        assert!(!result.to_string().contains("secret"));
+        assert_eq!(text.ends_with("[truncated]"), clipped);
+        assert_eq!(text.len() <= 1024, clipped);
     }
 }
 

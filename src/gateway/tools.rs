@@ -134,6 +134,15 @@ fn tools() -> Vec<Tool> {
             schema(json!({"job_id":nonempty}), &["job_id"]),
             &write,
         ),
+        tool(
+            "web_fetch",
+            "Fetch a public HTTP(S) page and return its untrusted text without running scripts.",
+            schema(
+                json!({"url":{"type":"string","minLength":1,"format":"uri"}}),
+                &["url"],
+            ),
+            &read.clone().open_world(true),
+        ),
     ]
 }
 
@@ -227,6 +236,7 @@ impl ServerHandler for GemcpService {
                 | "exec_command"
                 | "job_status"
                 | "job_cancel"
+                | "web_fetch"
         ) {
             tracing::info!(name = "[redacted]", "tool_called");
             // Match rmcp's ToolRouter for an unregistered tool.
