@@ -814,6 +814,7 @@ dependencies = [
  "actix-web",
  "base64 0.22.1",
  "clap",
+ "encoding_rs",
  "globset",
  "libc",
  "rand",
@@ -831,6 +832,7 @@ dependencies = [
  "tokio-test",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
