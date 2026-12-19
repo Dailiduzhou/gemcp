@@ -88,6 +88,7 @@ sudo ./gemcpctl install
 
 | 想了解什么 | 从这里开始 |
 | --- | --- |
+| 当前开发进度、验证结果、未完成事项 | [交接说明](docs/handoff.md) |
 | M1 如何测试、何时可以继续开发 | [接入与验收](docs/acceptance.md) |
 | Rust 模块、容器关系、M1–M5 范围 | [架构与实施顺序](docs/architecture.md) |
 | 在线与离线安装、反代、升级、备份 | [部署与运维](docs/deployment.md) |
