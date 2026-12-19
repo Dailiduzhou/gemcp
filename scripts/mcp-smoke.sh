@@ -53,7 +53,10 @@ post notifications/initialized 202 "$endpoint" \
     '{"jsonrpc":"2.0","method":"notifications/initialized"}' empty
 list='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 post tools/list 200 "$endpoint" "$list" \
-    '.result.tools | type == "array" and length == 1 and .[0].name == "ping"'
+    '.result.tools | type == "array" and (map(.name) | sort) == ([
+        "ping", "workspace_snapshot", "list_files", "search_code", "read_files",
+        "write_file", "edit_file", "exec_command", "job_status", "job_cancel", "web_fetch"
+    ] | sort)'
 post tools/call 200 "$endpoint" \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ping","arguments":{}}}' \
     '.result.content[0].text == "pong" and .result.isError != true'
