@@ -143,7 +143,12 @@ where
         if addresses.iter().any(|&ip| !is_public_ip(ip)) {
             return Err(BlockedTarget);
         }
-        let ip = *addresses.first().ok_or(FetchFailed)?;
+        let ip = addresses
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .or_else(|| addresses.first().copied())
+            .ok_or(FetchFailed)?;
         let response = request(url.clone(), ip, deadline).await?;
         match response.status {
             200..=299 => return render(original, &url, redirects, response, limit),

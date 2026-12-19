@@ -251,6 +251,30 @@ fn reply(status: u16, location: Option<&str>) -> Response {
 }
 
 #[tokio::test]
+async fn prefers_first_public_ipv4_and_falls_back_to_ipv6() {
+    let v4 = public_v4();
+    let v6 = public_v6();
+    let other_v4 = Ipv4Addr::new(203, 0, 114, 1).into();
+    for (addresses, expected) in [
+        (vec![v6, v4, other_v4], v4),
+        (vec![v4, v6], v4),
+        (vec![v6], v6),
+    ] {
+        fetch(
+            START,
+            1024,
+            |_, _| ready(Ok(addresses.clone())),
+            |_, ip, _| {
+                assert_eq!(ip, expected);
+                ready(Ok(reply(200, None)))
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn validates_and_pins_each_hop_even_on_the_same_host() {
     let mut answers = [public_v4(), public_v6()].into_iter();
     let mut seen = Vec::new();
@@ -260,7 +284,7 @@ async fn validates_and_pins_each_hop_even_on_the_same_host() {
         |host, port| {
             assert_eq!(host, "example.test");
             assert_eq!(port, 443);
-            ready(Ok(vec![answers.next().unwrap(), public_v4()]))
+            ready(Ok(vec![answers.next().unwrap()]))
         },
         |url, ip, deadline| {
             seen.push((url.to_string(), ip, deadline));
