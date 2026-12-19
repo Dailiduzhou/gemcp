@@ -7,14 +7,19 @@ edition = "2024"
 actix-web = "4"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+globset = "0.4.22"
+libc = "0.2.191"
 rand = "0.10"
+regex = "1.13.2"
 rmcp = { version = "3", features = ["server", "transport-streamable-http-server", "macros"] }
 rmcp-actix-web = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.3"
 subtle = "2"
+tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal", "process", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
