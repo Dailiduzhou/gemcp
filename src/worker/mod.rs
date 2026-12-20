@@ -199,20 +199,32 @@ pub(crate) async fn serve<
 ) -> Result<(), WorkerError> {
     tokio::pin!(shutdown);
     let report = tokio::select! {
-        result = &mut shutdown => return Ok(result?),
+        result = &mut shutdown => {
+            state.jobs.shutdown().await;
+            return result.map_err(WorkerError::Io);
+        },
         report = check() => report,
     };
     if !report.is_isolated() {
         error!(reachable = %report.targets(), "worker isolation check failed");
+        state.jobs.shutdown().await;
         return Err(WorkerError::Isolation);
     }
     ready();
     // Dropping this set also cancels the monitor on listener failure or shutdown.
     let mut monitor = JoinSet::new();
     let monitored = state.clone();
-    monitor.spawn(async move { isolation::monitor(&monitored.isolated, period, check).await });
+    monitor.spawn(async move {
+        isolation::monitor(&monitored.isolated, period, check, |isolated| {
+            if isolated {
+                monitored.jobs.recover();
+            } else {
+                monitored.jobs.quarantine();
+            }
+        })
+        .await
+    });
     let mut cleanup = tokio::time::interval(Duration::from_secs(30));
-    let deadline = REQUEST_DEADLINE.max(state.jobs.wait + Duration::from_secs(5));
     let mut tasks = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -232,7 +244,7 @@ pub(crate) async fn serve<
                 }
                 let state = state.clone();
                 tasks.spawn(async move {
-                    match timeout(deadline, handle(stream, state)).await {
+                    match timeout(REQUEST_DEADLINE, handle(stream, state)).await {
                         Err(_) => warn!("worker request timed out"),
                         Ok(Err(_)) => warn!("worker response write failed"),
                         Ok(Ok(())) => (),

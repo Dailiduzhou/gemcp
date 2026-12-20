@@ -7,29 +7,34 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, SeekFrom},
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    fs::File,
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::FileExt, process::ExitStatusExt},
+    },
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::{
-    fs::File,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
-    task::JoinSet,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::{JoinSet, spawn_blocking},
     time::{Instant, sleep, sleep_until, timeout},
 };
 
 const LOG_CAP: u64 = 8 * 1024 * 1024;
 const TOTAL_CAP: u64 = 64 * 1024 * 1024;
+const LOG_SLOTS: usize = (TOTAL_CAP / LOG_CAP) as usize;
 const FINISHED_CAP: usize = 32;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 const GRACE: Duration = Duration::from_millis(500);
 const REAP_GRACE: Duration = Duration::from_millis(250);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(3);
-const HEADER_BYTES: usize = 256;
+const HEADER_BYTES: usize = 320;
+const MAX_WAIT: Duration = super::REQUEST_DEADLINE.saturating_sub(Duration::from_secs(5));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +44,7 @@ struct Exec {
     #[serde(default)]
     background: bool,
     timeout_secs: Option<u64>,
+    wait_budget_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -66,31 +72,41 @@ fn offset(value: Value) -> Result<u64> {
 pub(super) struct JobManager {
     registry: Mutex<Registry>,
     slots: Arc<Semaphore>,
-    pub(super) wait: Duration,
+    log_slots: Arc<Semaphore>,
+    instance: u64,
+    wait: Duration,
     timeout_secs: u64,
 }
 
 #[derive(Default)]
 struct Registry {
+    quarantined: bool,
     sequence: u64,
     jobs: HashMap<String, Arc<Job>>,
     // Ordered by finish time, independently of launch order.
-    finished: VecDeque<(Instant, String, u64)>,
-    retained: u64,
+    finished: VecDeque<(Instant, String)>,
 }
 
 impl Registry {
-    fn prune(&mut self, retention: Duration) {
-        while let Some((when, _, _)) = self.finished.front() {
-            if when.elapsed() < retention
-                && self.finished.len() <= FINISHED_CAP
-                && self.retained <= TOTAL_CAP
-            {
-                break;
-            }
-            let (_, id, size) = self.finished.pop_front().unwrap();
+    fn evict_oldest(&mut self) {
+        if let Some((_, id)) = self.finished.pop_front() {
             self.jobs.remove(&id);
-            self.retained -= size;
+        }
+    }
+
+    fn prune(&mut self, retention: Duration) {
+        while let Some((when, _)) = self.finished.front()
+            && (when.elapsed() >= retention || self.finished.len() > FINISHED_CAP)
+        {
+            self.evict_oldest();
+        }
+    }
+
+    fn cancel_all(&self) {
+        for job in self.jobs.values() {
+            if job.finished.borrow().is_none() {
+                job.cancel.send_replace(true);
+            }
         }
     }
 }
@@ -98,8 +114,10 @@ impl Registry {
 struct Job {
     id: String,
     started: Instant,
-    log: tokio::sync::Mutex<Log>,
-    cancel: Notify,
+    log: Mutex<Log>,
+    // Held until the file closes, including any in-flight snapshot after eviction.
+    _reservation: OwnedSemaphorePermit,
+    cancel: watch::Sender<bool>,
     finished: watch::Sender<Option<Finish>>,
 }
 
@@ -110,30 +128,59 @@ struct Finish {
     exit: Option<ExitStatus>,
 }
 
+enum Stop {
+    Cancelled,
+    TimedOut,
+    Exited,
+    WaitError(io::Error),
+}
+
 impl JobManager {
     pub(super) fn new(cfg: &Config) -> Arc<Self> {
+        Self::with_limits(
+            cfg.max_jobs,
+            cfg.command_wait_secs,
+            cfg.command_timeout_secs,
+        )
+    }
+
+    fn with_limits(max_jobs: usize, wait_secs: u64, timeout_secs: u64) -> Arc<Self> {
         Arc::new(Self {
             registry: Mutex::default(),
-            slots: Arc::new(Semaphore::new(cfg.max_jobs)),
-            wait: Duration::from_secs(cfg.command_wait_secs),
-            timeout_secs: cfg.command_timeout_secs,
+            slots: Arc::new(Semaphore::new(max_jobs)),
+            log_slots: Arc::new(Semaphore::new(LOG_SLOTS)),
+            instance: rand::random(),
+            wait: Duration::from_secs(wait_secs).min(MAX_WAIT),
+            timeout_secs,
         })
     }
 
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(super) fn cleanup(&self) {
-        self.registry.lock().unwrap().prune(RETENTION);
+        self.registry().prune(RETENTION);
+    }
+
+    pub(super) fn quarantine(&self) {
+        let mut registry = self.registry();
+        registry.quarantined = true;
+        registry.cancel_all();
+    }
+
+    pub(super) fn recover(&self) {
+        self.registry().quarantined = false;
     }
 
     pub(super) async fn shutdown(&self) {
         let jobs: Vec<_> = {
-            let registry = self.registry.lock().unwrap();
+            let registry = self.registry();
             // Serialize closing admission with spawn and registration.
             self.slots.close();
+            registry.cancel_all();
             registry.jobs.values().cloned().collect()
         };
-        for job in &jobs {
-            job.cancel.notify_one();
-        }
         if timeout(CLEANUP_LIMIT, async {
             for job in jobs {
                 job.wait().await;
@@ -150,13 +197,7 @@ impl JobManager {
         if id.is_empty() {
             return Err(InvalidArguments);
         }
-        self.registry
-            .lock()
-            .unwrap()
-            .jobs
-            .get(id)
-            .cloned()
-            .ok_or(UnknownJob)
+        self.registry().jobs.get(id).cloned().ok_or(UnknownJob)
     }
 
     pub(super) async fn execute(
@@ -178,13 +219,18 @@ impl JobManager {
         match op {
             "exec_command" => {
                 let args: Exec = parse(args)?;
-                let background = args.background;
-                let job = self.start(workspace.ok_or(NotFound)?, args)?;
-                if background {
-                    // Snapshot at launch, even if the runner exits immediately.
-                    return Ok(job.response(None, 0, false, 0, String::new()));
+                let budget = args.wait_budget_ms.unwrap_or(60_000);
+                if budget > 60_000 {
+                    return Err(InvalidArguments);
                 }
-                let _ = timeout(self.wait, job.wait()).await;
+                let wait = self.wait.min(Duration::from_millis(budget));
+                let immediate = args.background || wait.is_zero();
+                let job = self.start(workspace.ok_or(NotFound)?, args)?;
+                if immediate {
+                    // Snapshot at launch, even if the runner exits immediately.
+                    return Ok(job.response(None, 0, false, 0, String::new(), false));
+                }
+                let _ = timeout(wait, job.wait()).await;
                 job.snapshot(None, limit).await
             }
             "job_status" => {
@@ -196,7 +242,7 @@ impl JobManager {
                 let args: Cancel = parse(args)?;
                 let job = self.lookup(&args.job_id)?;
                 if job.finished.borrow().is_none() {
-                    job.cancel.notify_one();
+                    job.cancel.send_replace(true);
                     timeout(CLEANUP_LIMIT, job.wait())
                         .await
                         .map_err(|_| Internal)?;
@@ -215,9 +261,14 @@ impl JobManager {
         {
             return Err(InvalidArguments);
         }
-        let permit = self.slots.clone().try_acquire_owned().map_err(|_| Busy)?;
+        let permit = {
+            let registry = self.registry();
+            if registry.quarantined {
+                return Err(Quarantined);
+            }
+            self.slots.clone().try_acquire_owned().map_err(|_| Busy)?
+        };
         let dir = workspace.command_dir(args.cwd.as_deref().unwrap_or("."))?;
-        let file = tempfile::tempfile().map_err(|_| Internal)?;
         let mut command = Command::new("/bin/bash");
         command
             .arg("-c")
@@ -243,27 +294,47 @@ impl JobManager {
                 }
             });
         }
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry();
+        if registry.quarantined {
+            return Err(Quarantined);
+        }
         if self.slots.is_closed() {
             return Err(Busy);
         }
+        // Reserve a full circular log before creating the file or spawning.
+        // An in-flight snapshot may keep an evicted file open, so check actual
+        // reservations after each eviction rather than counting registry entries.
+        while self.log_slots.available_permits() == 0 && !registry.finished.is_empty() {
+            registry.evict_oldest();
+        }
+        let reservation = self
+            .log_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Busy)?;
+        let file = tempfile::tempfile().map_err(|_| Internal)?;
+        registry.sequence = registry.sequence.checked_add(1).ok_or(Internal)?;
         let child = command.spawn().map_err(|_| Internal)?;
+        let pgid = child.id().ok_or(Internal)? as libc::pid_t;
         let started = Instant::now();
-        registry.sequence += 1;
         let job = Arc::new(Job {
-            id: format!("job_{:02}", registry.sequence),
+            id: format!("job_{:016x}_{:02}", self.instance, registry.sequence),
             started,
-            log: tokio::sync::Mutex::new(Log {
-                file: File::from_std(file),
+            log: Mutex::new(Log {
+                file,
                 total: 0,
+                dropped: 0,
+                failed: false,
             }),
-            cancel: Notify::new(),
+            _reservation: reservation,
+            cancel: watch::channel(false).0,
             finished: watch::channel(None).0,
         });
         registry.jobs.insert(job.id.clone(), job.clone());
         tokio::spawn(self.clone().run(
             job.clone(),
             child,
+            pgid,
             started + Duration::from_secs(seconds),
             permit,
         ));
@@ -274,40 +345,43 @@ impl JobManager {
         self: Arc<Self>,
         job: Arc<Job>,
         mut child: Child,
+        pgid: libc::pid_t,
         deadline: Instant,
         permit: OwnedSemaphorePermit,
     ) {
-        let pgid = child.id().unwrap() as libc::pid_t;
         let mut readers = JoinSet::new();
-        readers.spawn(
-            self.clone()
-                .read_pipe(job.clone(), child.stdout.take().unwrap()),
-        );
-        readers.spawn(
-            self.clone()
-                .read_pipe(job.clone(), child.stderr.take().unwrap()),
-        );
+        if let Some(stdout) = child.stdout.take() {
+            readers.spawn(job.clone().read_pipe(stdout));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            readers.spawn(job.clone().read_pipe(stderr));
+        }
 
-        // This task alone owns the child and signals its group. During grace,
-        // leave the leader unreaped so its PID cannot be recycled.
-        let (reason, exit) = tokio::select! {
+        // Keep the leader unreaped through the last group signal, even on
+        // normal exit. Its PID pins the group ID throughout the grace period.
+        let mut cancel = job.cancel.subscribe();
+        let reason = tokio::select! {
             biased;
-            _ = job.cancel.notified() => (Some("cancelled"), None),
-            _ = sleep_until(deadline) => (Some("timed_out"), None),
-            result = child.wait() => (None, Some(result)),
+            _ = cancel.wait_for(|cancelled| *cancelled) => Stop::Cancelled,
+            _ = sleep_until(deadline) => Stop::TimedOut,
+            observed = observe_exit(pgid) => observed.map_or_else(Stop::WaitError, |_| Stop::Exited),
         };
-        if reason.is_some() {
-            signal_group(pgid, libc::SIGTERM);
-            sleep(GRACE).await;
+        let still_owned = match &reason {
+            Stop::Cancelled | Stop::TimedOut => {
+                signal_group(pgid, libc::SIGTERM);
+                sleep(GRACE).await;
+                true
+            }
+            Stop::Exited => true,
+            Stop::WaitError(error) => {
+                tracing::warn!("could not observe command exit");
+                error.raw_os_error() != Some(libc::ECHILD)
+            }
+        };
+        if still_owned {
+            signal_group(pgid, libc::SIGKILL);
         }
-        // A successful wait only accounts for the leader. Always kill remaining
-        // members before draining pipes, including on ordinary shell exit.
-        signal_group(pgid, libc::SIGKILL);
-        let exit = match exit {
-            Some(result) => result,
-            None => child.wait().await,
-        }
-        .ok();
+        let exit = child.wait().await.ok();
         let mut read_error = false;
         let drain = async {
             while let Some(result) = readers.join_next().await {
@@ -331,44 +405,65 @@ impl JobManager {
             }
         })
         .await;
-        let status = reason.unwrap_or(if exit.is_some_and(|s| s.success()) {
+        let mut registry = self.registry();
+        // A quarantine can also arrive while the runner is draining pipes.
+        let status = if *job.cancel.borrow() {
+            "cancelled"
+        } else if matches!(reason, Stop::TimedOut) {
+            "timed_out"
+        } else if matches!(reason, Stop::Exited) && exit.is_some_and(|s| s.success()) {
             "completed"
         } else {
             "failed"
-        });
-        let size = job.log.lock().await.total.min(LOG_CAP);
-        let mut registry = self.registry.lock().unwrap();
+        };
         let when = Instant::now();
-        registry.finished.push_back((when, job.id.clone(), size));
+        registry.finished.push_back((when, job.id.clone()));
         registry.prune(RETENTION);
         drop(permit);
         job.finished
             .send_replace(Some(Finish { when, status, exit }));
     }
+}
 
-    async fn read_pipe(
-        self: Arc<Self>,
-        job: Arc<Job>,
-        mut pipe: impl AsyncRead + Unpin,
-    ) -> io::Result<()> {
-        let mut buf = vec![0; 64 * 1024];
-        loop {
-            let n = pipe.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
+fn exited(pid: libc::pid_t) -> io::Result<bool> {
+    loop {
+        // SAFETY: zero initialization also covers WNOHANG with no state change.
+        // waitid writes to this local siginfo and WNOWAIT leaves reaping to Tokio.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
-            let mut log = job.log.lock().await;
-            let before = log.total.min(LOG_CAP);
-            log.append(&buf[..n]).await?;
-            if before < LOG_CAP {
-                let mut registry = self.registry.lock().unwrap();
-                registry.retained += log.total.min(LOG_CAP) - before;
-                if registry.retained > TOTAL_CAP {
-                    registry.prune(RETENTION);
-                }
+            return Err(error);
+        }
+        // SAFETY: a successful P_PID wait returns child information or zero.
+        return Ok(unsafe { info.si_pid() } == pid);
+    }
+}
+
+async fn observe_exit(pid: libc::pid_t) -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Subscribe before checking so a concurrent exit cannot be missed.
+    let mut changes = signal(SignalKind::child()).ok();
+    while !exited(pid)? {
+        if let Some(stream) = &mut changes {
+            if stream.recv().await.is_none() {
+                changes = None;
             }
+        } else {
+            sleep(Duration::from_millis(10)).await;
         }
     }
+    Ok(())
 }
 
 fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
@@ -381,22 +476,65 @@ fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 }
 
 impl Job {
+    async fn read_pipe(self: Arc<Self>, mut pipe: impl AsyncRead + Unpin) -> io::Result<()> {
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = pipe.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let job = self.clone();
+            // Keep the file and its reservation together even if this reader
+            // is aborted while a blocking file operation is outstanding.
+            let (buffer, failed) = spawn_blocking(move || {
+                let mut log = job.log.lock().unwrap_or_else(|e| e.into_inner());
+                if !log.failed && log.append(&buf[..n]).is_err() {
+                    log.failed = true;
+                    tracing::warn!("command log capture failed");
+                }
+                (buf, log.failed)
+            })
+            .await?;
+            buf = buffer;
+            if failed {
+                // Closing the pipe on a storage error could SIGPIPE the child.
+                while pipe.read(&mut buf).await? != 0 {}
+                return Ok(());
+            }
+        }
+    }
+
     async fn wait(&self) {
         let mut state = self.finished.subscribe();
         let _ = state.wait_for(Option::is_some).await;
     }
 
-    async fn snapshot(&self, cursor: Option<u64>, limit: usize) -> Result<Value> {
-        let mut log = self.log.lock().await;
+    async fn snapshot(self: &Arc<Self>, cursor: Option<u64>, limit: usize) -> Result<Value> {
+        let job = self.clone();
+        spawn_blocking(move || job.read_snapshot(cursor, limit))
+            .await
+            .map_err(|_| Internal)?
+    }
+
+    fn read_snapshot(&self, cursor: Option<u64>, limit: usize) -> Result<Value> {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         let finish = *self.finished.borrow();
-        let dropped = log.total.saturating_sub(LOG_CAP);
-        let requested = cursor.unwrap_or(dropped);
+        let requested = cursor.unwrap_or(log.dropped);
         if requested > log.total {
             return Err(InvalidArguments);
         }
+        let budget = limit.saturating_sub(HEADER_BYTES);
+        let bytes = match log.read(requested.max(log.dropped), budget) {
+            Ok(bytes) => bytes,
+            Err(_) if log.failed => {
+                log.dropped = log.total;
+                Vec::new()
+            }
+            Err(_) => return Err(Internal),
+        };
+        let dropped = log.dropped;
         let start = requested.max(dropped);
-        let budget = limit - HEADER_BYTES;
-        let bytes = log.read(start, budget).await.map_err(|_| Internal)?;
+        let failed = log.failed;
         let eof = finish.is_some() && start + bytes.len() as u64 == log.total;
         drop(log);
         let (output, consumed) = decode(&bytes, budget, eof);
@@ -406,6 +544,7 @@ impl Job {
             requested < dropped,
             start + consumed as u64,
             output,
+            failed,
         ))
     }
 
@@ -416,6 +555,7 @@ impl Job {
         gap: bool,
         next: u64,
         output: String,
+        log_error: bool,
     ) -> Value {
         let status = finish.map_or("running", |f| f.status);
         let elapsed = finish
@@ -444,6 +584,10 @@ impl Job {
             text.push_str(" gap=true");
         }
         text.push('\n');
+        if log_error {
+            data["log_error"] = json!(true);
+            text.push_str("[log capture failed: some output was not retained]\n");
+        }
         debug_assert!(text.len() <= HEADER_BYTES);
         text.push_str(&output);
         data["output"] = Value::String(output);
@@ -456,34 +600,34 @@ impl Job {
 struct Log {
     file: File,
     total: u64,
+    dropped: u64,
+    failed: bool,
 }
 
 impl Log {
-    async fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let offset = self.total % LOG_CAP;
         let first = bytes.len().min((LOG_CAP - offset) as usize);
-        self.file.seek(SeekFrom::Start(offset)).await?;
-        self.file.write_all(&bytes[..first]).await?;
+        let end = self.total + bytes.len() as u64;
+        // Even a failed write can have partially overwritten old ring data.
+        self.dropped = end.saturating_sub(LOG_CAP);
+        self.file.write_all_at(&bytes[..first], offset)?;
         if first < bytes.len() {
-            self.file.rewind().await?;
-            self.file.write_all(&bytes[first..]).await?;
+            self.file.write_all_at(&bytes[first..], 0)?;
         }
-        self.file.flush().await?;
-        self.total += bytes.len() as u64;
+        self.total = end;
         Ok(())
     }
 
-    async fn read(&mut self, start: u64, budget: usize) -> io::Result<Vec<u8>> {
+    fn read(&self, start: u64, budget: usize) -> io::Result<Vec<u8>> {
         let len = (self.total - start).min(budget as u64) as usize;
         let mut bytes = vec![0; len];
         if len > 0 {
             let offset = start % LOG_CAP;
             let first = len.min((LOG_CAP - offset) as usize);
-            self.file.seek(SeekFrom::Start(offset)).await?;
-            self.file.read_exact(&mut bytes[..first]).await?;
+            self.file.read_exact_at(&mut bytes[..first], offset)?;
             if first < len {
-                self.file.rewind().await?;
-                self.file.read_exact(&mut bytes[first..]).await?;
+                self.file.read_exact_at(&mut bytes[first..], 0)?;
             }
         }
         Ok(bytes)
@@ -526,12 +670,7 @@ mod tests {
 
     #[tokio::test]
     async fn retention_drops_anonymous_log_and_expires_id() {
-        let manager = Arc::new(JobManager {
-            registry: Mutex::default(),
-            slots: Arc::new(Semaphore::new(1)),
-            wait: Duration::from_secs(1),
-            timeout_secs: 2,
-        });
+        let manager = JobManager::with_limits(1, 1, 2);
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::new(dir.path()).unwrap();
         let job = manager
@@ -541,37 +680,138 @@ mod tests {
         let id = job.id.clone();
         let weak = Arc::downgrade(&job);
         // tempfile() unlinks at creation. The job holds the only file handle.
-        let meta = job.log.lock().await.file.metadata().await.unwrap();
+        let meta = job.log.lock().unwrap().file.metadata().unwrap();
         assert_eq!(meta.nlink(), 0);
         assert_eq!(meta.len(), 3);
         drop(job);
         manager.cleanup();
         assert!(manager.lookup(&id).is_ok());
-        sleep(Duration::from_millis(5)).await;
-        manager
-            .registry
-            .lock()
-            .unwrap()
-            .prune(Duration::from_millis(1));
+        manager.registry().prune(Duration::ZERO);
         assert!(matches!(manager.lookup(&id), Err(UnknownJob)));
-        assert_eq!(manager.registry.lock().unwrap().retained, 0);
+        assert_eq!(manager.log_slots.available_permits(), LOG_SLOTS);
         assert!(weak.upgrade().is_none());
     }
 
     #[test]
-    fn retention_evicts_oldest_finished_first_under_both_caps() {
-        for (size, keep) in [(0, FINISHED_CAP), (LOG_CAP, (TOTAL_CAP / LOG_CAP) as usize)] {
-            let mut registry = Registry::default();
-            for n in 0..keep + 2 {
-                registry
-                    .finished
-                    .push_back((Instant::now(), n.to_string(), size));
-                registry.retained += size;
-            }
-            registry.prune(RETENTION);
-            assert_eq!(registry.finished.len(), keep);
-            assert_eq!(registry.finished.front().unwrap().1, "2");
-            assert_eq!(registry.retained, keep as u64 * size);
+    fn retention_evicts_oldest_finished_first() {
+        let mut registry = Registry::default();
+        for n in 0..FINISHED_CAP + 2 {
+            registry.finished.push_back((Instant::now(), n.to_string()));
         }
+        registry.prune(RETENTION);
+        assert_eq!(registry.finished.len(), FINISHED_CAP);
+        assert_eq!(registry.finished.front().unwrap().1, "2");
+    }
+
+    #[tokio::test]
+    async fn admission_evicts_before_writing_and_counts_open_readers() {
+        let manager = JobManager::with_limits(1, 1, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let start = || manager.start(&ws, parse(json!({"command":"printf x"})).unwrap());
+        let mut ids = Vec::new();
+        for _ in 0..LOG_SLOTS {
+            let job = start().unwrap();
+            job.wait().await;
+            ids.push(job.id.clone());
+        }
+        assert_eq!(manager.log_slots.available_permits(), 0);
+        let oldest = manager.lookup(&ids[0]).unwrap();
+        assert_eq!(
+            oldest.log.lock().unwrap().file.metadata().unwrap().nlink(),
+            0
+        );
+        let weak = Arc::downgrade(&oldest);
+        drop(oldest);
+        let next = start().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(manager.lookup(&ids[0]), Err(UnknownJob)));
+        assert_eq!(manager.registry().jobs.len(), LOG_SLOTS);
+        next.wait().await;
+
+        let reader = manager.lookup(&ids[1]).unwrap();
+        let running = start().unwrap();
+        assert!(matches!(manager.lookup(&ids[1]), Err(UnknownJob)));
+        assert!(matches!(manager.lookup(&ids[2]), Err(UnknownJob)));
+        assert!(manager.lookup(&ids[3]).is_ok());
+        assert_eq!(manager.log_slots.available_permits(), 0);
+        assert_eq!(
+            reader.snapshot(None, 1024).await.unwrap()["structured"]["output"],
+            "x"
+        );
+        drop(reader);
+        assert_eq!(manager.log_slots.available_permits(), 1);
+        running.wait().await;
+    }
+
+    #[tokio::test]
+    async fn log_failure_drains_both_pipes_and_reports_loss() {
+        let manager = JobManager::with_limits(1, 1, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let command = "while [ ! -f go ]; do sleep 0.01; done; \
+                       head -c 524288 /dev/zero && head -c 524288 /dev/zero >&2";
+        let job = manager
+            .start(&ws, parse(json!({"command":command})).unwrap())
+            .unwrap();
+        let backing = tempfile::NamedTempFile::new().unwrap();
+        job.log.lock().unwrap().file = File::open(backing.path()).unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        job.wait().await;
+        let response = job.snapshot(None, 1024).await.unwrap();
+        assert_eq!(response["structured"]["status"], "completed");
+        assert_eq!(response["structured"]["log_error"], true);
+        assert_eq!(response["structured"]["next_cursor"], "0");
+        assert!(
+            response["text"]
+                .as_str()
+                .unwrap()
+                .contains("log capture failed")
+        );
+    }
+
+    #[test]
+    fn foreground_wait_leaves_room_for_a_response_without_a_gateway_budget() {
+        assert_eq!(
+            JobManager::with_limits(1, 60, 2).wait,
+            Duration::from_secs(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_gates_admission_and_shutdown_is_permanent() {
+        let manager = JobManager::with_limits(1, 1, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let start = || manager.start(&ws, parse(json!({"command":"true"})).unwrap());
+        // Fail and recover before the runner even subscribes to cancellation.
+        let job = manager
+            .start(&ws, parse(json!({"command":"sleep 5"})).unwrap())
+            .unwrap();
+        manager.quarantine();
+        assert!(matches!(start(), Err(Quarantined)));
+        manager.recover();
+        timeout(Duration::from_secs(2), job.wait()).await.unwrap();
+        assert_eq!(job.finished.borrow().unwrap().status, "cancelled");
+        start().unwrap().wait().await;
+        manager.shutdown().await;
+        manager.recover();
+        assert!(matches!(start(), Err(Busy)));
+    }
+
+    #[tokio::test]
+    async fn observing_exit_leaves_leader_waitable() {
+        let mut child = Command::new("/bin/bash")
+            .args(["-c", "exit 17"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as libc::pid_t;
+        timeout(Duration::from_secs(2), observe_exit(pid))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exited(pid).unwrap());
+        assert_eq!(child.wait().await.unwrap().code(), Some(17));
     }
 }

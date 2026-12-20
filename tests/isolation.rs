@@ -102,10 +102,15 @@ fn probe_and_worker_require_valid_targets_without_domain_or_credentials() {
 async fn monitor_remains_quarantined_while_recheck_is_pending() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let isolated = AtomicBool::new(false);
-    let monitor = isolation::monitor(&isolated, Duration::from_millis(10), || async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        isolation::IsolationReport { reachable: vec![] }
-    });
+    let monitor = isolation::monitor(
+        &isolated,
+        Duration::from_millis(10),
+        || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            isolation::IsolationReport { reachable: vec![] }
+        },
+        |_| panic!("pending check should not change isolation"),
+    );
     assert!(timeout(Duration::from_millis(100), monitor).await.is_err());
     assert!(!isolated.load(Ordering::Acquire));
 }

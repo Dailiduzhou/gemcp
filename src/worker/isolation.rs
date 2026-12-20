@@ -62,6 +62,7 @@ pub(super) async fn monitor<C: Future<Output = IsolationReport>>(
     isolated: &AtomicBool,
     period: Duration,
     check: impl Fn() -> C,
+    transition: impl Fn(bool),
 ) {
     let mut timer = time::interval_at(time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -69,10 +70,15 @@ pub(super) async fn monitor<C: Future<Output = IsolationReport>>(
         timer.tick().await;
         let report = check().await;
         let now = report.is_isolated();
-        if isolated.swap(now, Ordering::Release) != now {
+        if isolated.load(Ordering::Acquire) != now {
+            // Close dispatch first on failure and reopen it last on recovery.
             if now {
+                transition(true);
+                isolated.store(true, Ordering::Release);
                 info!("worker isolation restored");
             } else {
+                isolated.store(false, Ordering::Release);
+                transition(false);
                 error!(reachable = %report.targets(), "worker quarantined: isolation check failed");
             }
         }

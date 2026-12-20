@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 pub(super) enum Error {
     InvalidArguments,
     Busy,
+    Quarantined,
     UnknownJob,
     InvalidUrl,
     BlockedTarget,
@@ -33,6 +34,7 @@ impl Error {
     pub(super) fn details(self) -> (&'static str, &'static str) {
         match self {
             Busy => ("busy", "too many running commands"),
+            Quarantined => ("quarantined", "worker isolation check failed"),
             UnknownJob => ("unknown_job", "unknown or expired job"),
             InvalidUrl => ("invalid_url", "invalid or unsupported URL"),
             BlockedTarget => ("blocked_target", "target address is not public"),

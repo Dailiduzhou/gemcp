@@ -12,7 +12,10 @@ pub mod protocol;
 pub mod worker;
 
 use config::Config;
-use gateway::worker::{WorkerClient, WorkerError as ClientError};
+use gateway::{
+    tools::GemcpService,
+    worker::{WorkerClient, WorkerError as ClientError},
+};
 use protocol::{ErrorCode, MAX_FRAME_BYTES, decode_response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::{
@@ -141,20 +144,30 @@ struct Local {
     dir: tempfile::TempDir,
     client: Arc<WorkerClient>,
     reachable: Arc<AtomicBool>,
+    fail_monitor: Arc<AtomicBool>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<Result<(), WorkerError>>,
 }
 
 impl Local {
     fn start() -> Self {
+        Self::with_limits(1, 1, LIMIT)
+    }
+
+    fn with_limits(max_jobs: usize, wait_secs: u64, client_timeout: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let state = worker::WorkerState::new(&settings(&dir.path().join("w"), address(&None)));
+        let mut cfg = settings(&dir.path().join("w"), address(&None));
+        cfg.max_jobs = max_jobs;
+        cfg.command_wait_secs = wait_secs;
+        let state = worker::WorkerState::new(&cfg);
         let (tx, rx) = mpsc::unbounded_channel();
         let rx = tokio::sync::Mutex::new(rx);
         let (stop, stopped) = oneshot::channel();
         let reachable = Arc::new(AtomicBool::new(false));
         let target = reachable.clone();
-        let mut client = WorkerClient::new("unused".into(), LIMIT);
+        let fail_monitor = Arc::new(AtomicBool::new(false));
+        let failed = fail_monitor.clone();
+        let mut client = WorkerClient::new("unused".into(), client_timeout);
         client.connector = Some(Box::new(move || {
             let (client, worker) = UnixStream::pair()?;
             tx.send(worker).map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -171,6 +184,7 @@ impl Local {
                         .ok_or(io::ErrorKind::BrokenPipe.into())
                 },
                 move || {
+                    assert!(!failed.load(Ordering::Relaxed), "simulated monitor failure");
                     std::future::ready(IsolationReport {
                         reachable: if target.load(Ordering::Relaxed) {
                             vec![address(&None)]
@@ -192,6 +206,7 @@ impl Local {
             dir,
             client: Arc::new(client),
             reachable,
+            fail_monitor,
             stop,
             task,
         }
@@ -633,6 +648,11 @@ async fn job_arguments_and_workspace_directory() {
         json!({"command":"true","timeout_secs":0}),
         json!({"command":"true","timeout_secs":1801}),
         json!({"command":"true","timeout_secs":"1"}),
+        json!({"command":"true","wait_budget_ms":null}),
+        json!({"command":"true","wait_budget_ms":-1}),
+        json!({"command":"true","wait_budget_ms":"20"}),
+        json!({"command":"true","wait_budget_ms":0.5}),
+        json!({"command":"true","wait_budget_ms":60001,"background":true}),
     ] {
         f.error("exec_command", args, "invalid_arguments").await;
     }
@@ -703,7 +723,9 @@ async fn job_exit_codes_combined_output_and_idempotent_cancel() {
         )
         .await;
     let job = &result["structured"];
-    assert_eq!(job["job_id"], "job_01");
+    let id = job["job_id"].as_str().unwrap();
+    assert!(id.starts_with("job_") && id.len() <= 64);
+    assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     assert_eq!(job["status"], "completed");
     assert_eq!(job["exit_code"], 0);
     assert!(matches!(job["output"].as_str(), Some("outerr" | "errout")));
@@ -719,7 +741,7 @@ async fn job_exit_codes_combined_output_and_idempotent_cancel() {
     expected["output"] = json!("");
     assert_eq!(end["structured"], expected);
     let bad = f.run("exec_command", json!({"command":"exit 37"})).await;
-    assert_eq!(bad["structured"]["job_id"], "job_02");
+    assert_ne!(bad["structured"]["job_id"], id);
     assert_eq!(bad["structured"]["status"], "failed");
     assert_eq!(bad["structured"]["exit_code"], 37);
     let signal = f
@@ -727,6 +749,65 @@ async fn job_exit_codes_combined_output_and_idempotent_cancel() {
         .await;
     assert_eq!(signal["structured"]["status"], "failed");
     assert_eq!(signal["structured"]["signal"], libc::SIGTERM);
+}
+
+#[tokio::test]
+async fn job_ids_do_not_alias_across_workers() {
+    let first = Files::new();
+    let old = first.run("exec_command", json!({"command":"true"})).await;
+    drop(first);
+    let second = Files::new();
+    let new = second.run("exec_command", json!({"command":"true"})).await;
+    let old_id = &old["structured"]["job_id"];
+    assert_ne!(old_id, &new["structured"]["job_id"]);
+    second
+        .error("job_status", json!({"job_id":old_id}), "unknown_job")
+        .await;
+}
+
+#[tokio::test]
+async fn job_foreground_wait_respects_worker_budget() {
+    let f = Files::new();
+    let start = tokio::time::Instant::now();
+    let result = timeout(
+        Duration::from_millis(850),
+        f.run(
+            "exec_command",
+            json!({"command":"sleep 5", "wait_budget_ms":80}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(75));
+    let job = &result["structured"];
+    assert_eq!(job["status"], "running");
+    f.run("job_cancel", json!({"job_id":job["job_id"]})).await;
+}
+
+#[tokio::test]
+async fn gateway_overrides_client_wait_and_returns_a_manageable_job() {
+    let local = Local::with_limits(1, 60, Duration::from_secs(2));
+    let gateway = GemcpService::new(Some(local.client.clone()), 32768);
+    let result = timeout(
+        Duration::from_secs(2),
+        gateway.invoke(
+            "exec_command",
+            json!({"command":"sleep 5", "wait_budget_ms":60000}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let job = result.structured_content.unwrap();
+    assert_eq!(job["status"], "running");
+    let id = job["job_id"].as_str().unwrap();
+    for (op, expected) in [("job_status", "running"), ("job_cancel", "cancelled")] {
+        let result = gateway.invoke(op, json!({"job_id":id})).await.unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["job_id"], id);
+        assert_eq!(data["status"], expected);
+    }
+    local.shutdown().await;
 }
 
 #[tokio::test]
@@ -853,6 +934,90 @@ async fn job_normal_exit_reaps_remaining_group() {
         .await;
     assert_eq!(r["structured"]["status"], "completed");
     group_gone(group_pids(f.dir.path()).await).await;
+}
+
+#[tokio::test]
+async fn quarantine_stops_background_and_in_flight_foreground_jobs() {
+    let local = Local::with_limits(2, 60, LIMIT);
+    let client = &local.client;
+    let background = client
+        .call("exec_command", json!({"command":TREE,"background":true}))
+        .await
+        .unwrap();
+    let pids = group_pids(local.dir.path()).await;
+    let foreground = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .call(
+                    "exec_command",
+                    json!({"command":"touch started; exec sleep 10"}),
+                )
+                .await
+                .unwrap()
+        }
+    });
+    timeout(Duration::from_millis(2500), async {
+        while !local.dir.path().join("started").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!foreground.is_finished());
+        local.reachable.store(true, Ordering::Relaxed);
+        wait_for_state(client, false).await;
+        assert!(matches!(
+            client.call("exec_command", json!({"command":"true"})).await,
+            Err(ClientError::Remote {code, ..}) if code=="unavailable"
+        ));
+        let result = foreground.await.unwrap();
+        assert_eq!(result["structured"]["status"], "cancelled");
+        group_gone(pids).await;
+        local.reachable.store(false, Ordering::Relaxed);
+        wait_for_state(client, true).await;
+        let id = &background["structured"]["job_id"];
+        let status = client
+            .call("job_status", json!({"job_id":id}))
+            .await
+            .unwrap();
+        assert_eq!(status["structured"]["status"], "cancelled");
+        let new = client
+            .call("exec_command", json!({"command":"true"}))
+            .await
+            .unwrap();
+        assert_eq!(new["structured"]["status"], "completed");
+    })
+    .await
+    .unwrap();
+    local.shutdown().await;
+}
+
+#[tokio::test]
+async fn job_shutdown_on_monitor_or_listener_failure() {
+    for monitor_failure in [true, false] {
+        let local = Local::start();
+        local
+            .client
+            .call("exec_command", json!({"command":TREE, "background":true}))
+            .await
+            .unwrap();
+        let pids = group_pids(local.dir.path()).await;
+        if monitor_failure {
+            local.fail_monitor.store(true, Ordering::Relaxed);
+        } else {
+            // Closing the connector channel makes the next accept fail.
+            drop(local.client);
+        }
+        let error = timeout(Duration::from_secs(2), local.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        if monitor_failure {
+            assert!(matches!(error, WorkerError::Isolation));
+        } else {
+            assert!(matches!(error, WorkerError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
+        }
+        group_gone(pids).await;
+    }
 }
 
 #[tokio::test]

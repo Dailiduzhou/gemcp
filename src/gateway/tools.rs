@@ -155,7 +155,11 @@ impl GemcpService {
         Self { worker, limit }
     }
 
-    async fn invoke(&self, name: &str, mut args: Value) -> Result<CallToolResult, WorkerError> {
+    pub(crate) async fn invoke(
+        &self,
+        name: &str,
+        mut args: Value,
+    ) -> Result<CallToolResult, WorkerError> {
         let Some(worker) = &self.worker else {
             return if name == "ping" {
                 Ok(CallToolResult::success(vec![ContentBlock::text("pong")]))
@@ -167,8 +171,15 @@ impl GemcpService {
         };
         if name == "ping" {
             args = json!({});
+        } else if let Some(fields) = args.as_object_mut() {
+            fields.insert("max_output_bytes".into(), json!(self.limit));
+            if name == "exec_command" {
+                // Reserve time for the response and always override client input.
+                let budget = worker.timeout.as_millis().saturating_sub(2000).min(60_000);
+                fields.insert("wait_budget_ms".into(), json!(budget));
+            }
         } else {
-            args["max_output_bytes"] = json!(self.limit);
+            return Ok(error_result("invalid tool arguments".into()));
         }
         let mut result = worker.call(name, args).await?;
         let invalid = || WorkerError::Protocol("invalid tool result".into());
