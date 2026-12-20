@@ -70,6 +70,10 @@
 2. 从公网运行 [mcp-smoke.sh](../scripts/mcp-smoke.sh) 五步全部通过，工具枚举已核对全部 11 个名称。
 3. 通过公网 HTTPS 另行调用 `workspace_snapshot`、`write_file`、`read_files`、`edit_file`、`list_files`、`search_code`，用 `exec_command` 查看内核与 rustc 版本，启动后台任务并用 `job_status` 查询。`web_fetch` 抓取公网页面成功，HTTP 返回 200，结构化字段 `status` 为 200，正文带 `[untrusted web content]` 标记。元数据访问、路径越界和未知任务均按预期报错。测试文件已从工作区移除。
 
+### Gemini 网页端 M4 调用
+
+2026-12-20 更新连接端点后，Gemini 网页端成功连接并实际调用了 `write_file` 和 `exec_command`，网关日志记录了对应 `tool_called`。若仍保留旧连接，旧密钥已失效，请删除后只保留新连接。
+
 ### Cargo 镜像源（已解决）
 
 此前的依赖拉取超时已通过镜像源解决。本地沙箱首次启动生成了含镜像源的 `/cache/cargo/config.toml`，已有文件不会覆盖。服务器 Worker 通过 rsproxy 成功执行 `cargo add serde_json@1 && cargo fetch`。uv 0.14 正常可用，国内 PyPI 镜像更快。
@@ -98,4 +102,3 @@ docker compose logs gateway worker
 ## 后续工作
 
 1. 开始 M5，开发 `gemcpctl`、在线与离线发布包及 CI，演练升级、备份恢复和保留数据卸载。
-2. 在 Gemini 网页端刷新连接工具列表，并用 M4 工具做一次真实调用验证。
