@@ -24,9 +24,9 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 ### 协议与进程边界
 
 - 现有 Caddy 终止 HTTPS，保留 Host 和路径。网关通过 Actix Web、`rmcp` 和 `rmcp-actix-web` 提供无状态 Streamable HTTP，处理初始化、通知、工具枚举和调用。
-- 网关只接入反代网络，Worker 只接入沙箱网络。两者只共享 `data/run`。网关连接 `/run/gemcp/worker.sock`，每次连接传递一对带长度前缀的 JSON 请求和响应，校验版本、请求 ID 和帧大小。
-- Compose 下由 Worker 返回 `pong`。Worker 不可用或处于隔离状态时，网关报告工具错误。未配置 `GEMCP_WORKER_SOCKET` 时，网关自行响应 `ping`，其余工具仍需 Worker。
-- 网关向 Worker 传递工具文本预算（默认 32 KiB），Worker 据此生成结果，未指定时采用自身配置。网关返回前再次限制文本长度。任务表、并发控制和临时日志由 Worker 管理，网关重启不清空任务。
+- 网关只接入反代网络，Worker 只接入沙箱网络。两者只共享 `data/run`。网关连接 `/run/gemcp/worker.sock`，每次连接传递一对带长度前缀的 JSON 请求和响应，校验版本、请求 ID 和帧大小（每帧上限 4 MiB）。
+- Compose 下由 Worker 返回 `pong`。运行期隔离检查失败时，Worker 取消运行中的任务并停止接收新任务。Worker 不可用或处于隔离状态时，网关报告工具错误。未配置 `GEMCP_WORKER_SOCKET` 时，网关自行响应 `ping`，其余工具仍需 Worker。
+- 网关向 Worker 传递工具文本预算（默认 32 KiB），Worker 据此生成结果，未指定时采用自身配置。网关返回前再次限制文本长度，并校验非 `ping` 工具的可选结构化结果是否为 JSON 对象、序列化大小是否[符合预算](tools.md#实现约定)。任务表、并发控制和临时日志由 Worker 管理，网关重启不清空任务。
 
 ## 代码组织与命令
 
@@ -51,7 +51,7 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 | M1 接入 | 已完成 | 2026-12-19 本地协议、公网 HTTPS 和 Gemini Web 实际调用均通过 |
 | M2 OAuth | 已放弃 | M1 证实 Gemini 可直接使用带密钥的 URL，单用户部署长期采用静态路径密钥作为唯一正式认证方式 |
 | M3 沙箱 | 已完成 | 真实 Docker 主机已验证网络、权限、运行期隔离、规则重载、容器重启、Docker 守护进程重启和整机重启（2026-12-20） |
-| M4 工具 | 已实现并验证 | 2026-12-19 自动测试、宿主机端到端、本地双容器及真实服务器公网 HTTPS 验证通过 |
+| M4 工具 | 已实现并验证 | 2026-12-19 自动测试、宿主机端到端、本地双容器及真实服务器公网 HTTPS 验证通过。2026-12-20 审查修复后重新部署，六步冒烟与 M4 公网复测通过 |
 | M5 发布 | 未开始 | [安装器和发布包](deployment.md)、CI、升级与恢复演练 |
 
 各项证据见[接入与验收](acceptance.md)和[交接说明](handoff.md)。
@@ -62,6 +62,6 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 
 ## 参考依据
 
-- [Google Developer Mode 使用说明](https://developers.google.com/connected-apps/mcp/dev-mode/usage) 与 [Google MCP 服务优化建议](https://developers.google.com/connected-apps/mcp/server-optimization)。
-- [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) 与 [Actix Web 适配库](https://docs.rs/rmcp-actix-web/)。
-- [GemLatch 认证实现](https://github.com/DicSeek/gemlatch/blob/279f665f2c7b060e3a141328f3a2194794708e7a/src/main/auth.rs) 是静态密钥接入的行为参考，不是 OAuth 实现，也不是 Gemini 兼容性证明。独立实现，不复制其 GPL 源码。
+- Google Developer Mode 使用说明与 MCP 服务优化建议。
+- Rust MCP SDK（`rmcp`）与 Actix Web 适配库（`rmcp-actix-web`）。
+- 静态密钥接入仅参考外部项目的认证行为（提交 `279f665`），独立实现，未复制其 GPL 源码。Gemini 兼容性以[实际接入记录](acceptance.md)为准。

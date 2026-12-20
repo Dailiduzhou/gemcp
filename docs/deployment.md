@@ -8,7 +8,7 @@
 
 | 条件 | 要求 |
 | --- | --- |
-| 服务器 | 优先 Linux amd64，ARM64 待构建与实测。低配参考环境为 2 vCPU、1.7 GiB 内存、已有其他业务。 |
+| 服务器 | Compose 两个服务均指定 `platform: linux/amd64`。低配参考环境为 2 vCPU、1.7 GiB 内存、已有其他业务。 |
 | 容器 | Rootful Docker Engine、Compose v2、Docker 的 iptables 防火墙后端。首版不承诺支持原生 nftables 后端、Rootless、Docker Desktop 或 Podman。 |
 | 公网入口 | 已备案域名的独立子域名，例如 `<公网域名>`。A 记录指向 ECS；只有 IPv6 端到端可用时才发布 AAAA 记录。 |
 | HTTPS | 现有 Caddy 负责证书和反代。按其签证方式放行必要端口，通常是 80/443。不要对公网开放 Gateway 的 8765。 |
@@ -16,7 +16,7 @@
 
 ## 2. 构建和传输
 
-在开发机仓库根目录构建两个目标。唯一的沙箱镜像已包含 Bash、Git、rg、fd、curl、Python、uv、Rust 和 clang/LLVM/lld 等工具。
+在开发机仓库根目录构建两个目标。Dockerfile 在 `build`、`gateway` 和 `sandbox` 阶段均检查 `TARGETARCH`，原生 ARM 构建会报错。在 ARM 开发机上也要指定 `--platform linux/amd64`。唯一的沙箱镜像已包含 Bash、Git、rg、fd、curl、Python、uv、Rust 和 clang/LLVM/lld 等工具。
 
 ```bash
 docker buildx build --platform linux/amd64 --target gateway -t gemcp-gateway:0.2.0 --load .
@@ -48,10 +48,13 @@ cp -n .env.example .env
 | `GEMCP_WORKER_CONTAINER` | 与实际 Worker 容器名一致，供防火墙检查使用 |
 | `GEMCP_MAX_OUTPUT_BYTES` | 网关与 Worker 的工具文本预算，默认 32768 字节，范围 1024–1048576 |
 | `GEMCP_MAX_JOBS` | Worker 并发命令数，默认 2，范围 1–8 |
-| `GEMCP_COMMAND_WAIT_SECS` | 前台等待时间，默认 5 秒，范围 1–60 秒，超过后返回任务 ID |
+| `GEMCP_WORKER_TIMEOUT_SECS` | 网关调用 Worker 的超时，默认 30 秒，范围 1–300 秒 |
+| `GEMCP_COMMAND_WAIT_SECS` | 前台等待上限，默认 5 秒，范围 1–60 秒，实际等待还受网关预算和 20 秒硬上限约束 |
 | `GEMCP_COMMAND_TIMEOUT_SECS` | 命令默认期限为 600 秒，范围 1–1800 秒，单次可用 `timeout_secs` 指定 |
 
-以上最后四项均有 Compose 默认值。升级时更新 `compose.yaml`，已有 `.env` 无需新增必填项。
+以上最后五项均有 Compose 默认值。升级时更新 `compose.yaml`，已有 `.env` 无需新增必填项。
+
+网关从 Worker 调用超时中预留 2 秒用于返回响应。前台最多等待 `min(GEMCP_COMMAND_WAIT_SECS, max(0, GEMCP_WORKER_TIMEOUT_SECS - 2), 20)` 秒。等待用尽时，未结束的命令返回任务 ID 并继续运行，执行期限仍由命令超时控制。
 
 在 `deploy/` 下先创建目录、容器和网络，核对并应用出站规则后再启动。
 
@@ -82,7 +85,9 @@ scripts/mcp-smoke.sh "$endpoint"
 unset endpoint
 ```
 
-五步通过（含核对 11 个工具名和调用 `ping`）后，在 Gemini Developer Mode 创建连接，填写 `https://<公网域名>/mcp/<key>`，实际调用 `ping` 并对照[验收记录](acceptance.md)。
+六步冒烟依次检查 `initialize`、`notifications/initialized`（202）、`tools/list`（核对 11 个名称）、`ping`（`pong`）、`tools/call-list-files`（调用 `list_files`，参数 `{"limit":1}`）和错误密钥（401）。第五步可发现只支持 `ping` 的旧 Worker。
+
+全部通过后，在 Gemini Developer Mode 创建连接，填写 `https://<公网域名>/mcp/<key>`，实际调用 `ping` 并对照[验收记录](acceptance.md)。
 
 ## 5. 日常运维与资源限制
 
@@ -96,6 +101,7 @@ unset endpoint
 | 内存上限 | 128 MiB | 384 MiB |
 | 内存与 Swap 合计上限 | 128 MiB | 1280 MiB |
 | PID 上限 | 64 | 256 |
+| `/tmp` tmpfs | — | `192m` |
 
 以上为 Compose 默认上限。实际可用 Swap 取决于宿主机。
 

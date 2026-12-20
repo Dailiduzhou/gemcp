@@ -2,7 +2,7 @@
 
 让 Gemini 网页版通过远程 MCP 在自己的 Linux 服务器上读写项目、编译和测试。模型推理留在 Gemini Web，服务器只运行 Rust 网关和隔离的 Docker 开发沙箱，不需要另配模型 API Key。
 
-**0.2.0 已实现 M4，2026-12-19 通过公网 HTTPS 验证。** 网关通过 `tools/list` 公布 [11 个工具](docs/tools.md)。Gemini Web 已实测通过 URL 路径中的静态密钥调用 `ping`，项目已放弃 OAuth。
+**0.2.0 已实现 M4，2026-12-20 审查修复后已重新部署并通过公网 HTTPS 复测。** 网关通过 `tools/list` 公布 [11 个工具](docs/tools.md)。Gemini Web 已实测通过 URL 路径中的静态密钥调用 `ping`，项目已放弃 OAuth。
 
 - 连通性检查用 `ping`，返回 `pong`。
 - 浏览与修改工作区用 `workspace_snapshot`、`list_files`、`search_code`、`read_files`、`write_file` 和 `edit_file`。
@@ -16,7 +16,7 @@
 
 ### 构建和传输镜像
 
-在开发机的仓库根目录构建两个 Linux amd64 镜像。Apple Silicon 上使用交叉编译，默认构建目标为网关。
+在开发机的仓库根目录构建两个镜像，默认目标为网关。Dockerfile 仅支持 `linux/amd64`，Apple Silicon 上请保留下列交叉编译参数，原生 ARM 构建会失败。
 
 ```bash
 docker buildx build --platform linux/amd64 -t gemcp-gateway:0.2.0 --load .
@@ -59,13 +59,13 @@ sudo ./firewall.sh check         # 核对规则并在 Worker 容器内运行隔�
 sudo ./firewall.sh install-unit  # 开机后自动重新应用规则
 ```
 
-**任一禁止目标能建立 TCP 连接时，Worker 会拒绝启动。** 运行期间默认每 30 秒复查一次，发现目标可达就进入隔离状态，拒绝包括 `ping` 在内的请求。后续检查通过后自动恢复。重建沙箱网络后需重新应用并检查防火墙规则。
+**任一禁止目标能建立 TCP 连接时，Worker 会拒绝启动。** 运行期间默认每 30 秒复查一次，发现目标可达就进入隔离状态，取消运行中的任务并拒绝包括 `ping` 在内的请求。后续检查通过后自动恢复。重建沙箱网络后需重新应用并检查防火墙规则。
 
 ### 验证公网端点
 
 将 [Caddy 示例](deploy/Caddyfile.example) 的域名改为实际域名，合并到现有配置，验证后重载。网关不发布宿主机端口。先用无效路径确认日志不会记录密钥，再在 `deploy/` 下用 `docker compose exec gateway gemcp key show` 查看端点。
 
-在装有 curl 和 jq 的外部测试机上，从仓库根目录用 Bash 运行以下命令，确认列出 11 个工具且 Worker 返回 `pong`。完整 URL 是凭据，避免把真实密钥写入命令历史。
+在装有 curl 和 jq 的外部测试机上，从仓库根目录用 Bash 运行[六步冒烟脚本](scripts/mcp-smoke.sh)。脚本检查初始化、初始化通知、11 个工具名、`ping` 返回 `pong`、Worker 成功执行 `list_files`（`{"limit":1}`）和错误密钥返回 `401`。完整 URL 是凭据，避免把真实密钥写入命令历史。
 
 ```bash
 read -rs -p 'MCP URL: ' endpoint
@@ -80,7 +80,7 @@ unset endpoint
 
 ```bash
 cargo test --offline
-GEMCP_DOMAIN=127.0.0.1 cargo run --offline -- serve
+GEMCP_DOMAIN=localhost cargo run --offline -- serve
 cargo run --offline -- key show
 ```
 
@@ -104,9 +104,9 @@ sudo ./gemcpctl install
 | 当前开发进度、验证结果、未完成事项 | [交接说明](docs/handoff.md) |
 | 各阶段验收结果与待测项 | [接入与验收](docs/acceptance.md) |
 | Rust 模块、容器关系、M1–M5 范围 | [架构与实施顺序](docs/architecture.md) |
-| 在线与离线安装、反代、升级、备份 | [部署与运维](docs/deployment.md) |
+| Compose 部署、六步冒烟、升级与备份 | [部署与运维](docs/deployment.md) |
 | 认证、网络和文件隔离能保护什么 | [安全边界](docs/security.md) |
-| 11 个工具、参数和任务行为 | [MCP 工具约定](docs/tools.md) |
+| 11 个工具的参数、输出上限和任务续读 | [MCP 工具约定](docs/tools.md) |
 
 本项目面向个人、单用户和单工作区。**能调用 Shell 工具的人，能读取、修改、删除或上传整个工作区。** 不要把生产凭据或唯一一份项目数据放进沙箱。
 
