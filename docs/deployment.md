@@ -65,7 +65,7 @@ sudo ./firewall.sh check
 sudo ./firewall.sh install-unit
 ```
 
-[防火墙脚本](../deploy/firewall.sh) 的 `check` 核对规则并在 Worker 内执行 `gemcp probe-isolation`。检查失败时先排查规则和探测目标，重建网络后重新应用并检查规则。`install-unit` 启用 `gemcp-firewall.service`，用于开机时在 Docker 启动后重建规则。Docker 守护进程重启和整机重启仍待维护窗口验收。
+[防火墙脚本](../deploy/firewall.sh) 的 `check` 核对规则并在 Worker 内执行 `gemcp probe-isolation`。检查失败时先排查规则和探测目标，重建网络后重新应用并检查规则。`install-unit` 启用 `gemcp-firewall.service`，用于开机时在 Docker 启动后重建规则。2026-12-20 在真实主机验证了 Docker 守护进程重启和整机重启：规则在 Docker 启动后由 `gemcp-firewall.service` 应用，Worker 在规则生效前拒绝启动，规则恢复后自动恢复。
 
 ## 4. 复用 Caddy 并接入 Gemini
 

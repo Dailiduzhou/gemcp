@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构](architecture.md) · [部署](deployment.md) · [安全](security.md) · [工具](tools.md)
 
-截至 2026-12-19，M1 已通过，M2 已取消，M3 仅剩两项重启验收，M4 已实现并通过验证，M5 未开始。以下结果来自[交接记录](handoff.md)，复测步骤见[部署与运维](deployment.md)。
+截至 2026-12-20，M1 已通过，M2 已取消，M3 已通过全部验收，M4 已实现并通过验证，M5 未开始。以下结果来自[交接记录](handoff.md)，复测步骤见[部署与运维](deployment.md)。
 
 ## M1 接入（2026-12-19 通过）
 
@@ -30,15 +30,14 @@ M1 实测后已放弃 OAuth，静态路径密钥是唯一正式认证方式。�
 | 项目 | 结果 | 实测证据 |
 | --- | --- | --- |
 | M3 网络 | 通过 | Worker 内 9 个禁止目标全部阻断，覆盖网桥网关、宿主机内外网地址、两处元数据服务和反代容器。DNS 正常，公网镜像站和 PyPI 返回 200。IPv6 地址数为 0，IPv6 连接失败。 |
-| M3 重启 | **部分通过** | 正常重启容器后恢复 `pong`。移除规则后重启，Worker 检出 7 个可达目标，以退出码 1 拒绝启动，Compose 持续重试，网关返回 `sandbox unavailable`。恢复规则后自动恢复。 |
-| M3 运行期隔离 | 通过 | 运行中移除规则，30 秒内拒绝包括 `ping` 在内的请求。恢复规则后 30 秒内自动恢复，进程未中断。 |
+| M3 容器重启 | 通过 | 正常重启容器后恢复 `pong`。移除规则后重启，Worker 检出 7 个可达目标，以退出码 1 拒绝启动，Compose 持续重试，网关返回 `sandbox unavailable`。恢复规则后自动恢复。 |
+| M3 运行期隔离 | 通过 | 运行中移除规则，约 30 秒后进入隔离并拒绝 `ping`，返回 `sandbox unavailable`；重新应用规则后 30 秒内自动恢复，Worker 进程未重启。 |
+| M3 规则重载 | 通过 | 执行 `systemctl restart gemcp-firewall.service` 后，`INPUT`、`DOCKER-USER` 与 `GEMCP-SBX` 规则完整，容器内探测为 `isolated`。 |
+| M3 Docker 守护进程重启 | 通过 | 2026-12-20 维护窗口执行 `systemctl restart docker`。14 个容器全部重启并恢复 Up，既有防火墙规则未被清空，无需重新应用；Worker 隔离自检通过，`firewall.sh check` 与公网五步冒烟通过。 |
+| M3 整机重启 | 通过 | 2026-12-20 维护窗口重启主机。开机后 Docker 启动，`gemcp-firewall.service` 在 Docker 之后应用规则。Worker 容器先于规则就绪启动时自检失败并反复重启（退出码 1），规则应用后自动进入监听；`firewall.sh check`、公网五步冒烟和 M4 只读调用通过。宿主 8765 端口未监听，14 个容器全部恢复运行。 |
 | M3 权限 | 通过 | Worker 以 UID 10001 运行，无 Capability，启用 `no-new-privileges`，根文件系统只读。PID 上限 256，内存 384 MiB，含 Swap 合计 1280 MiB，CPU 1.5 核。 |
 | M3 挂载与网络 | 通过 | Worker 仅挂载工作区、缓存和运行目录，无密钥或 Docker 套接字。网关只挂载认证和运行目录。两者分别接入沙箱和反代网络，均未发布端口。 |
 
-以下两项**尚未执行**，待维护窗口分别验证。每次都要核对规则恢复顺序，运行 `sudo ./firewall.sh check` 和公网冒烟脚本。若禁止目标可达，Worker 必须拒绝服务，隔离恢复后才可返回 `pong`。
-
-- [ ] 重启 Docker 守护进程。
-- [ ] 重启整机，核对 `gemcp-firewall.service` 执行结果。
 
 ## M4 工具（2026-12-19 通过）
 

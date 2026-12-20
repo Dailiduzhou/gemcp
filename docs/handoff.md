@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构](architecture.md) · [部署](deployment.md) · [安全](security.md) · [工具](tools.md) · [验收](acceptance.md)
 
-更新于 2026-12-19。本文记录当前代码、服务器部署和验证的实际状态，以及尚未完成的工作。
+更新于 2026-12-20。本文记录当前代码、服务器部署和验证的实际状态，以及尚未完成的工作。
 
 本文不记录真实域名、IP、服务器别名或其他业务系统的名称，这些只保存在目标服务器本地的配置中。
 
@@ -12,8 +12,8 @@
 | --- | --- |
 | M1 接入（Key 认证、`ping`） | 已实现，已通过 Gemini 网页端实测 |
 | 原 M2 OAuth 授权服务器 | **已放弃**，静态测试密钥即为正式认证方式 |
-| M3 沙箱（双容器、Unix Socket、出站隔离、非 root、资源限制） | 已实现，真实主机已验证网络、权限、运行期隔离和容器重启 |
-| M3 的 Docker 守护进程重启和整机重启验收 | **未执行**，会影响同机其他业务，需要维护窗口 |
+| M3 沙箱（双容器、Unix Socket、出站隔离、非 root、资源限制） | 已实现，真实主机已验证网络、权限、运行期隔离、规则重载、容器和守护进程重启及整机重启 |
+| M3 的 Docker 守护进程重启和整机重启验收 | **已通过**，2026-12-20 维护窗口执行 |
 | M4 工具 | 已实现并验证，网关列出 `ping` 和 [10 个工具](tools.md)，真实服务器已更新 |
 | M5 发布 | 未开始，待实现 `gemcpctl`、在线与离线发布包及 CI |
 
@@ -42,7 +42,10 @@
 | --- | --- |
 | M3 网络 | 从 Worker 容器内探测 9 个禁止目标全部被阻断：宿主机各网桥网关和内网 IP 的 22 端口、公网 IP 的 22 和 443 端口、阿里云元数据 `100.100.100.200:80`、链路本地元数据、反代容器。公网访问正常（镜像站和 PyPI 返回 200），DNS 正常。容器内 IPv6 地址数为 0，v6 连接被阻断 |
 | M3 容器重启 | 正常重启后 Worker 恢复并返回 `pong`。移除防火墙规则后重启，Worker 自检列出 7 个可达目标并以 exit 1 拒绝启动，由 compose 反复重启直到规则恢复；期间网关返回 `sandbox unavailable`，不会伪造 `pong`。规则重新应用后 Worker 自动恢复 |
-| M3 运行期隔离 | Worker 运行中移除规则，30 秒内进入隔离状态并拒绝包括 `ping` 在内的请求；重新应用规则后 30 秒内自动恢复，进程不中断 |
+| M3 运行期隔离 | Worker 运行中移除规则，约 30 秒内进入隔离状态，公网 `ping` 返回 `sandbox unavailable`；重新应用规则后 30 秒内自动恢复，Worker 进程 PID 和重启计数不变 |
+| M3 规则重载 | `systemctl restart gemcp-firewall.service` 后规则数量完整，`firewall.sh check` 通过，容器内 `probe-isolation` 返回 `isolated` |
+| M3 Docker 守护进程重启 | 2026-12-20 维护窗口执行 `systemctl restart docker`。14 个容器全部恢复 Up；`INPUT`、`DOCKER-USER` 和 `GEMCP-SBX` 规则未被清空，无需重新应用；Worker 重启后自检通过，`firewall.sh check` 和公网五步冒烟通过 |
+| M3 整机重启 | 2026-12-20 维护窗口重启整机。`gemcp-firewall.service` 在 Docker 启动后执行并应用规则；Worker 容器先于规则就绪启动时自检失败，以 exit 1 反复重启，规则生效后自动恢复监听。`firewall.sh check`、公网五步冒烟和 M4 只读调用均通过；宿主机 8765 端口未监听，14 个容器全部恢复运行 |
 | M3 权限 | Worker 以 uid 10001 运行，丢弃全部 Capability，开启 `no-new-privileges`，根文件系统只读，pids 256、内存 384 MiB、内存加 Swap 1280 MiB、CPU 1.5 核。只挂载 `data/workspace`、`data/cache`、`data/run`，只接入沙箱网络，没有 Docker socket，访问不到密钥目录，环境变量中没有密钥。网关只挂载 `data/auth` 和 `data/run`，看不到工作区，只接入反代所在的网络，没有发布任何端口，宿主机 8765 端口未监听 |
 | 公网端到端 | 从外网运行 `scripts/mcp-smoke.sh` 五步全部通过，`ping` 由 Worker 应答。网关、反代、Worker 日志中密钥出现次数均为 0 |
 | 对同机业务的影响 | 部署前后同机现有业务栈的三个站点 HTTP 状态一致，其 12 个容器全程保持 Up |
@@ -75,7 +78,7 @@
 
 - 部署目录保留原有 `.env`。新版 `compose.yaml` 已为 `GEMCP_MAX_OUTPUT_BYTES`、`GEMCP_MAX_JOBS`、`GEMCP_COMMAND_WAIT_SECS` 和 `GEMCP_COMMAND_TIMEOUT_SECS` 提供[默认值](deployment.md#3-配置与启动)，无需新增必填项。
 - `data/auth` 和 `data/run` 权限为 `0700`，`data/workspace` 和 `data/cache` 为 `0755`，属主均为 UID 10001。网关接入反代网络，Worker 仅接入沙箱网络。
-- 防火墙在 `INPUT` 首条规则阻断沙箱到宿主机的流量，在 `DOCKER-USER` 首条规则转入 `GEMCP-SBX`。`gemcp-firewall.service` 已启用，开机恢复效果仍待验收。
+- 防火墙在 `INPUT` 首条规则阻断沙箱到宿主机的流量，在 `DOCKER-USER` 首条规则转入 `GEMCP-SBX`。`gemcp-firewall.service` 已启用，2026-12-20 整机重启验证了开机恢复顺序：规则在 Docker 启动后应用，Worker 在规则就绪前拒绝服务，规则生效后自动恢复。
 - 反代配置可能在后续发布时被覆盖，发布后需复查并重载。建议用独立配置和 `import` 保留站点。完整 URL 是凭据，反代错误日志也可能泄露 URI。密钥轮换和日志检查见[部署与运维](deployment.md)。
 - Gemini 网页端已实测 `ping`。若已有连接仍只显示旧清单，可刷新连接的工具列表和参数定义，再核对 11 项工具。
 - 仓库中不保留真实域名、IP、服务器别名和其他业务系统名称或路径；向仓库添加内容前先检查。
@@ -94,5 +97,5 @@ docker compose logs gateway worker
 
 ## 后续工作
 
-1. 安排维护窗口，分别验证 Docker 守护进程重启和整机重启，按[验收清单](acceptance.md)检查防火墙恢复顺序、隔离与公网调用。
-2. 开始 M5，开发 `gemcpctl`、在线与离线发布包及 CI，演练升级、备份恢复和保留数据卸载。
+1. 开始 M5，开发 `gemcpctl`、在线与离线发布包及 CI，演练升级、备份恢复和保留数据卸载。
+2. 在 Gemini 网页端刷新连接工具列表，并用 M4 工具做一次真实调用验证。
