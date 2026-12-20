@@ -60,10 +60,19 @@ fn public_unicast_only() {
         "febf::1",
         "ff00::1",
         "ffff::1",
-        "2001:db8::1",
+        "2001::1",
+        "2001:1::1",
         "2001:2::1",
+        "2001:3::1",
+        "2001:4:112::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2001:1ff:ffff::1",
+        "2001:db8::1",
+        "2002::1",
         "2002:7f00:1::1",
         "3fff::1",
+        "3fff:fff:ffff::1",
     ] {
         let ip = addr.parse().unwrap();
         assert!(!is_public_ip(ip), "{addr}");
@@ -74,7 +83,17 @@ fn public_unicast_only() {
     let IpAddr::V4(v4) = public_v4() else {
         unreachable!()
     };
-    for ip in [public_v4(), public_v6(), v4.to_ipv6_mapped().into()] {
+    // Classification only. Never resolve or connect to these addresses.
+    for ip in [
+        public_v4(),
+        public_v6(),
+        v4.to_ipv6_mapped().into(),
+        "2001:200::1".parse().unwrap(),
+        "2001:4860:4860::8888".parse().unwrap(),
+        "2606:4700:4700::1111".parse().unwrap(),
+        "2a00:1450:4001::1".parse().unwrap(),
+        "3fff:1000::1".parse().unwrap(),
+    ] {
         assert!(is_public_ip(ip), "{ip}");
     }
 }
@@ -157,11 +176,17 @@ fn html_skips_hidden_elements_and_decodes_entities_once() {
     }
 }
 
-#[test]
-fn final_headers_content_policy_and_charsets() {
-    let mut r = parse_headers("HTTP/1.1 103 Early Hints\r\nLocation: /ignored\r\n\r\nHTTP/2 200\r\ncOnTeNt-TyPe: TEXT/HTML;\r\n Charset=\"windows-1252\"\r\nContent-Encoding: Identity\r\n\r\nLocation: /trailer\r\n").unwrap();
+#[tokio::test]
+async fn final_headers_content_policy_and_charsets() {
+    let wire = concat!(
+        "HTTP/1.1 103 Early Hints\r\nLocation: /ignored\r\n\r\n",
+        "HTTP/2 200\r\ncOnTeNt-TyPe: TEXT/HTML;\r\n Charset=\"windows-1252\"\r\n",
+        "Content-Encoding: Identity\r\n\r\nLocation: /trailer\r\n",
+    );
+    let mut r = read_response(wire.as_bytes()).await.unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(r.location, None);
+    assert_eq!(r.body, b"Location: /trailer\r\n");
     r.body = b"<p>caf\xe9</p>".to_vec();
     assert_eq!(decode(&r).unwrap(), ("text/html".into(), "café".into()));
     r.content_type = Some("application/xhtml+xml; charset=unknown".into());
@@ -201,6 +226,26 @@ fn final_headers_content_policy_and_charsets() {
         "HTTP/1.1 200 OK\nContent-Encoding: gzip\nContent-Encoding: identity\n",
     ] {
         assert!(matches!(parse_headers(bad), Err(FetchFailed)));
+    }
+}
+
+#[tokio::test]
+async fn header_limit_includes_interim_blocks_and_requires_a_blank_line() {
+    let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    let start = "HTTP/2 200\nX-Test: ";
+    let padding = MAX_HEADER_BYTES as usize - interim.len() - start.len() - 2;
+    let exact = format!("{interim}{start}{}\n\nbody", "x".repeat(padding));
+    assert_eq!(read_response(exact.as_bytes()).await.unwrap().body, b"body");
+    for bad in [
+        format!("{interim}{exact}"),
+        interim.to_owned(),
+        "HTTP/1.1 200 OK\r\n".to_owned(),
+        "HTTP/2 302\nLocation: /a\nlocation: /b\n\n".to_owned(),
+    ] {
+        assert!(matches!(
+            read_response(bad.as_bytes()).await,
+            Err(FetchFailed)
+        ));
     }
 }
 
@@ -428,18 +473,24 @@ if env | grep -iE '^(http|https|all)_proxy='; then exit 1; fi
 printf '%s\n' "$@" > "$0.args"
 while [ "$1" != -- ]; do
     case "$1" in
-        -D) shift; headers=$1 ;;
+        -D) shift; test "$1" = - ;;
         --resolve) shift; pin=$1 ;;
-        --max-filesize) shift; test "$1" = {size} ;;
-        --location|-L) exit 1 ;;
+        --max-filesize|--location|-L) exit 1 ;;
     esac
     shift
 done
 test "$pin" = "example.test:80:[{ip}]"
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n' > "$headers"
+case "$2" in
+    */header) printf 'HTTP/1.1 200 OK\r\nX-Huge: '; exec cat /dev/zero ;;
+    */interim) printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\n\nhello'; exit 0 ;;
+    */length) printf 'HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n'; exec head -c {size} /dev/zero ;;
+    */no-headers) exit 28 ;;
+esac
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n'
 case "$2" in
     https://example.test:80/ok) printf 'hello' ;;
     */large) exec yes x ;;
+    */exact) exec head -c {body_limit} /dev/zero ;;
     */prefix) printf 'abc'; exit 63 ;;
     */empty) exit 63 ;;
     */timeout) head -c {body_limit} /dev/zero; exit 28 ;;
@@ -465,26 +516,48 @@ esac
     assert!(!r.truncated);
     let args = fs::read_to_string(dir.path().join("curl.args")).unwrap();
     for pair in [
+        "--silent\n--show-error\n",
+        "--no-buffer\n",
         "--noproxy\n*\n",
         "--proto\n=http,https\n",
         "--proto-redir\n=http,https\n",
         "--connect-timeout\n5\n",
+        "--max-time\n",
+        "-D\n-\n",
+        "-H\nAccept: text/html,",
         "-H\nAccept-Encoding: identity\n",
         "--\nhttps://example.test:80/ok\n",
     ] {
         assert!(args.contains(pair), "{args}");
     }
-    let headers = args.split_once("-D\n").unwrap().1.lines().next().unwrap();
-    assert!(!Path::new(headers).exists());
-    let r = run("large", limit).await.unwrap();
-    assert!(r.truncated);
+    let max_time: f64 = args
+        .split_once("--max-time\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(max_time > 0.0 && max_time <= limit.as_secs_f64());
+    assert_eq!(run("interim", limit).await.unwrap().body, b"hello");
+    let r = run("exact", limit).await.unwrap();
+    assert!(!r.truncated);
     assert_eq!(r.body.len(), MAX_BODY_BYTES);
-    let r = run("prefix", limit).await.unwrap();
-    assert!(r.truncated);
-    assert_eq!(r.body, b"abc");
+    for path in ["large", "length"] {
+        let r = run(path, limit).await.unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.body.len(), MAX_BODY_BYTES);
+        let result = render(START, &Url::parse(START).unwrap(), 0, r, 1024).unwrap();
+        assert_eq!(result["structured"]["bytes_received"], MAX_BODY_BYTES);
+        assert_eq!(result["structured"]["truncated"], true);
+    }
+    assert!(matches!(run("header", limit).await, Err(FetchFailed)));
+    assert!(matches!(run("prefix", limit).await, Err(FetchFailed)));
     assert!(matches!(run("empty", limit).await, Err(FetchFailed)));
     assert!(matches!(run("failed", limit).await, Err(FetchFailed)));
     assert!(matches!(run("timeout", limit).await, Err(Timeout)));
+    assert!(matches!(run("no-headers", limit).await, Err(Timeout)));
     assert!(matches!(
         run("wait", Duration::from_millis(200)).await,
         Err(Timeout)
@@ -506,7 +579,7 @@ async fn curl_pinned_to_loopback_reads_headers_and_bounds_body() {
     // pin and an ephemeral port, bypassing the public target policy.
     let url = Url::parse(&format!("http://example.test:{port}/page")).unwrap();
     let server = tokio::spawn(async move {
-        for n in 0..3 {
+        for n in 0..4 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -517,13 +590,20 @@ async fn curl_pinned_to_loopback_reads_headers_and_bounds_body() {
             assert!(request.contains("Accept-Encoding: identity\r\n"));
             let reply = match n {
                 0 => {
-                    "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                    "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Type: text/plain\r\nContent-Length: 99999999\r\n\r\n"
                 }
                 1 => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                2 => {
+                    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n"
+                }
                 _ => "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort",
             };
             socket.write_all(reply.as_bytes()).await.unwrap();
-            if n == 1 {
+            if n == 0 {
+                // The redirect must be followed without waiting for its body.
+                let mut byte = [0];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            } else if n == 1 || n == 2 {
                 socket
                     .write_all(&vec![b'x'; MAX_BODY_BYTES + 1])
                     .await
@@ -544,10 +624,14 @@ async fn curl_pinned_to_loopback_reads_headers_and_bounds_body() {
     assert_eq!(r.status, 302);
     assert_eq!(r.location.as_deref(), Some("/next"));
     assert_eq!(r.content_type.as_deref(), Some("text/plain"));
-    assert_eq!(r.body, b"ok");
-    let r = run().await.unwrap();
-    assert!(r.truncated);
-    assert_eq!(r.body.len(), MAX_BODY_BYTES);
+    assert!(r.body.is_empty());
+    for _ in 0..2 {
+        let r = run().await.unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.truncated);
+        assert_eq!(r.body.len(), MAX_BODY_BYTES);
+        assert!(r.body.iter().all(|&b| b == b'x'));
+    }
     assert!(matches!(run().await, Err(FetchFailed)));
     server.await.unwrap();
 }

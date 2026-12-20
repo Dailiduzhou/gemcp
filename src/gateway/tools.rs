@@ -10,7 +10,7 @@ use rmcp::{
     service::RequestContext,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 #[derive(Clone)]
 pub struct GemcpService {
@@ -150,6 +150,23 @@ fn error_result(text: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
+// Count escaped JSON bytes without allocating another copy of the result.
+struct ByteBudget(usize);
+
+impl io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl GemcpService {
     pub fn new(worker: Option<Arc<WorkerClient>>, limit: usize) -> Self {
         Self { worker, limit }
@@ -183,6 +200,14 @@ impl GemcpService {
         }
         let mut result = worker.call(name, args).await?;
         let invalid = || WorkerError::Protocol("invalid tool result".into());
+        if name != "ping"
+            && let Some(data) = result.get("structured")
+        {
+            let budget = ByteBudget(self.limit.saturating_mul(2).max(16 * 1024));
+            if !data.is_object() || serde_json::to_writer(budget, data).is_err() {
+                return Err(invalid());
+            }
+        }
         if name != "ping" && !result["ok"].as_bool().ok_or_else(invalid)? {
             let failure = &result["error"];
             let code = failure["code"]
@@ -204,7 +229,9 @@ impl GemcpService {
             truncate_text(&mut text, self.limit);
             return Ok(error_result(text));
         }
-        let mut text = result["text"].as_str().ok_or_else(invalid)?.to_owned();
+        let Some(Value::String(mut text)) = result.get_mut("text").map(Value::take) else {
+            return Err(invalid());
+        };
         truncate_text(&mut text, self.limit);
         let mut response = CallToolResult::success(vec![ContentBlock::text(text)]);
         if name != "ping" {

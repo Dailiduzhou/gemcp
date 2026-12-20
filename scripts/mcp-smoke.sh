@@ -60,4 +60,7 @@ post tools/list 200 "$endpoint" "$list" \
 post tools/call 200 "$endpoint" \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ping","arguments":{}}}' \
     '.result.content[0].text == "pong" and .result.isError != true'
+post tools/call-list-files 200 "$endpoint" \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_files","arguments":{"limit":1}}}' \
+    '.result.isError != true and (.result.content | type == "array")'
 post invalid-key 401 "${endpoint%/*}/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$list" status-only

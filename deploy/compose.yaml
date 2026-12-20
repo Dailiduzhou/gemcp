@@ -2,6 +2,7 @@ name: gemcp
 
 services:
   gateway:
+    platform: linux/amd64
     image: ${GEMCP_IMAGE:-gemcp-gateway:0.2.0}
     build:
       context: ..
@@ -43,6 +44,7 @@ services:
 
   # Only the worker mounts the workspace. Never attach it to the gateway network.
   worker:
+    platform: linux/amd64
     image: ${GEMCP_SANDBOX_IMAGE:-gemcp-sandbox:0.2.0}
     build:
       context: ..

@@ -7,11 +7,11 @@ use encoding_rs::{Encoding, UTF_8};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet, io::Read, net::IpAddr, os::unix::process::ExitStatusExt, path::Path,
+    collections::HashSet, net::IpAddr, os::unix::process::ExitStatusExt, path::Path,
     process::Stdio, time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     net::lookup_host,
     process::Command,
     time::{Instant, timeout_at},
@@ -101,13 +101,13 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 ))
         }
         IpAddr::V6(v6) => {
-            // Only global unicast. Exclude documentation, benchmarking and
-            // transition networks (including 6to4 and Teredo).
+            // Inside 2000::/3 exclude all of 2001::/23, both documentation
+            // prefixes and 6to4, even where special-purpose exceptions exist.
             let [a, b, ..] = v6.segments();
             (0x2000..=0x3fff).contains(&a)
                 && !matches!(
                     (a, b),
-                    (0x2001, 0 | 2 | 0x10..=0x2f | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
                 )
         }
     }
@@ -152,7 +152,7 @@ where
         let response = request(url.clone(), ip, deadline).await?;
         match response.status {
             200..=299 => return render(original, &url, redirects, response, limit),
-            301 | 302 | 303 | 307 | 308 => {
+            status if is_redirect(status) => {
                 let location = response
                     .location
                     .filter(|s| !s.is_empty())
@@ -166,6 +166,10 @@ where
     Err(FetchFailed)
 }
 
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 #[derive(Debug, Default)]
 struct Response {
     status: u16,
@@ -177,7 +181,6 @@ struct Response {
 }
 
 async fn fetch_once(program: &Path, url: &Url, ip: IpAddr, deadline: Instant) -> Result<Response> {
-    let headers = tempfile::NamedTempFile::new().map_err(|_| FetchFailed)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or(Timeout)?;
@@ -193,6 +196,7 @@ async fn fetch_once(program: &Path, url: &Url, ip: IpAddr, deadline: Instant) ->
             "--globoff",
             "--silent",
             "--show-error",
+            "--no-buffer",
             "--noproxy",
             "*",
             "--proto",
@@ -203,9 +207,7 @@ async fn fetch_once(program: &Path, url: &Url, ip: IpAddr, deadline: Instant) ->
             "5",
         ])
         .arg("--max-time")
-        .arg(format!("{:.3}", remaining.as_secs_f64().max(0.001)))
-        .arg("--max-filesize")
-        .arg((MAX_BODY_BYTES + 1).to_string());
+        .arg(format!("{:.3}", remaining.as_secs_f64().max(0.001)));
     if let Some(Host::Domain(host)) = url.host() {
         let port = url.port_or_known_default().ok_or(InvalidUrl)?;
         let addr = match ip {
@@ -217,9 +219,7 @@ async fn fetch_once(program: &Path, url: &Url, ip: IpAddr, deadline: Instant) ->
             .arg(format!("{host}:{port}:{addr}"));
     }
     let mut child = command
-        .arg("-D")
-        .arg(headers.path())
-        .args(["-o", "-"])
+        .args(["-D", "-"])
         .arg("-H")
         .arg("Accept: text/html, application/xhtml+xml, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1")
         .args(["-H", "Accept-Encoding: identity", "--", url.as_str()])
@@ -230,96 +230,104 @@ async fn fetch_once(program: &Path, url: &Url, ip: IpAddr, deadline: Instant) ->
         .spawn()
         .map_err(|_| FetchFailed)?;
 
-    let mut body = Vec::new();
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or(FetchFailed)?
-        .take((MAX_BODY_BYTES + 1) as u64);
+    // Keep the pipe open through wait so closing it cannot race our kill
+    // and turn an intentional cutoff into a curl write error.
+    let mut stdout = child.stdout.take().ok_or(FetchFailed)?;
     let transfer = async {
-        stdout
-            .read_to_end(&mut body)
-            .await
-            .map_err(|_| FetchFailed)?;
-        if body.len() > MAX_BODY_BYTES {
+        let response = read_response(&mut stdout).await;
+        let cutoff = response
+            .as_ref()
+            .is_ok_and(|r| r.truncated || is_redirect(r.status));
+        if cutoff || response.is_err() {
             let _ = child.start_kill();
         }
-        child.wait().await.map_err(|_| FetchFailed)
-    };
-    let exit = match timeout_at(deadline, transfer).await {
-        Ok(Ok(exit)) => exit,
-        result => {
-            let _ = child.kill().await;
-            return Err(if result.is_err() {
-                Timeout
-            } else {
-                FetchFailed
-            });
+        let exit = child.wait().await.map_err(|_| FetchFailed)?;
+        // A completed curl can race start_kill(). Preserve its actual error.
+        match exit.code() {
+            Some(0) => response,
+            Some(28) => Err(Timeout),
+            None if cutoff && exit.signal() == Some(libc::SIGKILL) => response,
+            _ => Err(FetchFailed),
         }
     };
-    // A completed curl can race start_kill(). Preserve its actual error
-    // even if it had already written the extra byte.
-    let truncated = match exit.code() {
-        Some(0) => body.len() > MAX_BODY_BYTES,
-        Some(28) => return Err(Timeout),
-        Some(63) if !body.is_empty() => true,
-        None if body.len() > MAX_BODY_BYTES && exit.signal() == Some(libc::SIGKILL) => true,
-        _ => return Err(FetchFailed),
-    };
-    body.truncate(MAX_BODY_BYTES);
-    let mut raw = Vec::new();
-    headers
-        .as_file()
-        .take(MAX_HEADER_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| FetchFailed)?;
-    if raw.len() as u64 > MAX_HEADER_BYTES {
-        return Err(FetchFailed);
+    match timeout_at(deadline, transfer).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(Timeout)
+        }
     }
-    let mut response = parse_headers(&String::from_utf8_lossy(&raw))?;
-    response.body = body;
-    response.truncated = truncated;
+}
+
+async fn read_response(stdout: impl AsyncRead + Unpin) -> Result<Response> {
+    // Limit the entire header sequence, including interim responses. Keep
+    // the same buffered reader for any body bytes read with the last line.
+    let mut reader = BufReader::new(stdout);
+    let mut headers = (&mut reader).take(MAX_HEADER_BYTES);
+    let mut raw = Vec::new();
+    let mut response = loop {
+        let start = raw.len();
+        let n = headers
+            .read_until(b'\n', &mut raw)
+            .await
+            .map_err(|_| FetchFailed)?;
+        if n == 0 {
+            return Err(FetchFailed);
+        }
+        if matches!(&raw[start..], b"\r\n" | b"\n") {
+            let block = parse_headers(&String::from_utf8_lossy(&raw))?;
+            if !(100..200).contains(&block.status) {
+                break block;
+            }
+            raw.clear();
+        }
+    };
+    if !is_redirect(response.status) {
+        reader
+            .take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut response.body)
+            .await
+            .map_err(|_| FetchFailed)?;
+        response.truncated = response.body.len() > MAX_BODY_BYTES;
+        response.body.truncate(MAX_BODY_BYTES);
+    }
     Ok(response)
 }
 
 fn parse_headers(raw: &str) -> Result<Response> {
     let mut lines = raw.lines().peekable();
-    loop {
-        let line = lines.next().ok_or(FetchFailed)?;
-        let status = line
-            .strip_prefix("HTTP/")
-            .and_then(|s| s.split_ascii_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-            .ok_or(FetchFailed)?;
-        let mut response = Response {
-            status,
-            ..Response::default()
-        };
-        while let Some(line) = lines.next() {
-            if line.is_empty() {
-                break;
-            }
-            let (key, value) = line.split_once(':').ok_or(FetchFailed)?;
-            let mut value = value.trim().to_owned();
-            while let Some(extra) = lines.next_if(|s| s.starts_with([' ', '\t'])) {
-                value.push(' ');
-                value.push_str(extra.trim());
-            }
-            let field = match key.trim().to_ascii_lowercase().as_str() {
-                "content-type" => &mut response.content_type,
-                "content-encoding" => &mut response.encoding,
-                "location" => &mut response.location,
-                _ => continue,
-            };
-            if field.replace(value).is_some() {
-                return Err(FetchFailed);
-            }
+    let line = lines.next().ok_or(FetchFailed)?;
+    let status = line
+        .strip_prefix("HTTP/")
+        .and_then(|s| s.split_ascii_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or(FetchFailed)?;
+    let mut response = Response {
+        status,
+        ..Response::default()
+    };
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            break;
         }
-        // Ignore any trailers following the final header block.
-        if !(100..200).contains(&status) {
-            return Ok(response);
+        let (key, value) = line.split_once(':').ok_or(FetchFailed)?;
+        let mut value = value.trim().to_owned();
+        while let Some(extra) = lines.next_if(|s| s.starts_with([' ', '\t'])) {
+            value.push(' ');
+            value.push_str(extra.trim());
+        }
+        let field = match key.trim().to_ascii_lowercase().as_str() {
+            "content-type" => &mut response.content_type,
+            "content-encoding" => &mut response.encoding,
+            "location" => &mut response.location,
+            _ => continue,
+        };
+        if field.replace(value).is_some() {
+            return Err(FetchFailed);
         }
     }
+    Ok(response)
 }
 
 fn decode(response: &Response) -> Result<(String, String)> {

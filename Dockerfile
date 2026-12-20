@@ -3,6 +3,8 @@
 ARG GEMCP_FROM=build
 
 FROM --platform=$BUILDPLATFORM rust:1-slim-bookworm AS build
+ARG TARGETARCH
+RUN test "${TARGETARCH:-amd64}" = amd64 || { echo "gemcp requires --platform linux/amd64 (TARGETARCH=$TARGETARCH)" >&2; exit 1; }
 # Debian ships no x86_64 cross gcc for arm64 hosts; clang+lld target x86_64 directly.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang lld libc6-dev-amd64-cross libgcc-12-dev-amd64-cross \
@@ -22,6 +24,8 @@ RUN --mount=type=cache,target=/app/target \
 FROM ${GEMCP_FROM} AS gemcp-binary
 
 FROM debian:bookworm-slim AS sandbox
+ARG TARGETARCH
+RUN test "${TARGETARCH:-amd64}" = amd64 || { echo "gemcp requires --platform linux/amd64 (TARGETARCH=$TARGETARCH)" >&2; exit 1; }
 # Override when the default mirror is slow or flaky: --build-arg DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
 ARG DEBIAN_MIRROR=http://deb.debian.org/debian
 # Both the classic sources.list and the deb822 debian.sources layouts are handled.
@@ -66,6 +70,8 @@ ENTRYPOINT ["/usr/local/bin/gemcp-sandbox-entrypoint.sh"]
 CMD ["worker"]
 
 FROM debian:bookworm-slim AS gateway
+ARG TARGETARCH
+RUN test "${TARGETARCH:-amd64}" = amd64 || { echo "gemcp requires --platform linux/amd64 (TARGETARCH=$TARGETARCH)" >&2; exit 1; }
 RUN groupadd --gid 10001 gemcp \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin gemcp \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/gemcp/auth

@@ -105,14 +105,23 @@ pub(crate) async fn handle(
     let request = protocol::read_frame(&mut stream, MAX_FRAME_BYTES)
         .await
         .and_then(|bytes| protocol::decode_request(&bytes));
-    let response = match request {
+    let mut response = match request {
         Ok(request) => dispatch(request, state).await,
         Err(error) => error.into_response(),
     };
-    let bytes = serde_json::to_vec(&response).map_err(|_| ProtocolError::Invalid {
-        code: ErrorCode::Internal,
-        id: response.id,
-    })?;
+    let encode = |response: &Response| {
+        serde_json::to_vec(response).map_err(|_| ProtocolError::Invalid {
+            code: ErrorCode::Internal,
+            id: response.id.clone(),
+        })
+    };
+    let mut bytes = encode(&response)?;
+    // Text and structured output can both contain the same control bytes,
+    // each expanding to six bytes in JSON. Never send a partial result.
+    if bytes.len() > MAX_FRAME_BYTES {
+        response = Response::failure(response.id, ErrorCode::TooLarge);
+        bytes = encode(&response)?;
+    }
     protocol::write_frame(&mut stream, &bytes).await?;
     stream.shutdown().await?;
     Ok(())

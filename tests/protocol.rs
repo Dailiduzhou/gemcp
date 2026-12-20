@@ -32,6 +32,45 @@ async fn framed_request_and_response_round_trip() {
 }
 
 #[tokio::test]
+async fn four_mib_frame_limit_covers_gateway_and_worker_budgets() {
+    const MIB: usize = 1024 * 1024;
+    assert_eq!(MAX_FRAME_BYTES, 4 * MIB);
+    // The HTTP body limit is applied to JSON that is already escaped.
+    let request = Request {
+        v: VERSION,
+        id: "a".repeat(32),
+        op: "write_file".into(),
+        args: json!({"path":"file","mode":"create","content":"\n".repeat(MIB / 2),"max_output_bytes":MIB}),
+    };
+    let encoded = encode(&request).unwrap();
+    assert!(encoded.len() > MIB);
+    assert_eq!(decode_request(&encoded).unwrap(), request);
+    let response = Response::success(
+        request.id,
+        json!({
+            "ok":true,"text":"t".repeat(MIB),"structured":{"output":"x".repeat(2 * MIB - 13)}
+        }),
+    );
+    let bytes = serde_json::to_vec(&response).unwrap();
+    assert!(decode_response(&bytes).unwrap().ok);
+
+    let prefix = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
+    let err = read_frame(&mut prefix.as_slice(), usize::MAX)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::TooLarge);
+    let oversized = vec![0; MAX_FRAME_BYTES + 1];
+    let mut wire = Vec::new();
+    let err = write_frame(&mut wire, &oversized).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::TooLarge);
+    assert!(wire.is_empty());
+    assert_eq!(
+        decode_response(&oversized).unwrap_err().code(),
+        ErrorCode::TooLarge
+    );
+}
+
+#[tokio::test]
 async fn length_is_checked_before_reading_the_body() {
     let error = read_frame(&mut &[0, 0, 0, 0][..], MAX_FRAME_BYTES)
         .await

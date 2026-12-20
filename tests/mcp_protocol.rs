@@ -467,6 +467,17 @@ async fn gateway_bounds_untrusted_worker_responses() {
                 "list_files" => {
                     json!({"ok":true,"text":"界".repeat(1000),"structured":{"test":true}})
                 }
+                "workspace_snapshot" => json!({"ok":true,"text":"plain"}),
+                "write_file" => json!({"ok":true,"text":"secret","structured":[]}),
+                "edit_file" => json!({"ok":true,"text":"secret","structured":"secret"}),
+                "job_cancel" => json!({"ok":true,"text":"secret","structured":null}),
+                // Each newline becomes two bytes on the wire. The object adds eight.
+                "exec_command" => {
+                    json!({"ok":true,"text":"ok","structured":{"x":"\n".repeat(8188)}})
+                }
+                "job_status" => {
+                    json!({"ok":true,"text":"secret","structured":{"x":"\n".repeat(8189)}})
+                }
                 "read_files" | "web_fetch" => {
                     json!({"ok":false,"error":{"code":"Invalid\nCode","message":format!("a\u{1}b\n\t{}","x".repeat(600))}})
                 }
@@ -494,6 +505,11 @@ async fn gateway_bounds_untrusted_worker_responses() {
     assert!(text.len() <= 1024 && prefix.chars().all(|c| c == '界'));
     assert_eq!(suffix, format!("{} bytes omitted]", 3000 - prefix.len()));
     assert_eq!(good["result"]["structuredContent"]["test"], true);
+    let plain = rpc(send("workspace_snapshot").await, 3).await;
+    assert_eq!(plain["result"]["content"][0]["text"], "plain");
+    assert!(plain["result"].get("structuredContent").is_none());
+    let exact = rpc(send("exec_command").await, 3).await;
+    assert_eq!(exact["result"]["structuredContent"]["x"], "\n".repeat(8188));
     for name in ["read_files", "web_fetch"] {
         let failure = rpc(send(name).await, 3).await;
         assert_eq!(failure["result"]["isError"], true);
@@ -502,7 +518,15 @@ async fn gateway_bounds_untrusted_worker_responses() {
             format!("error (error): ab\n\t{}", "x".repeat(495))
         );
     }
-    assert_unavailable(send("search_code").await, "protocol").await;
+    for name in [
+        "search_code",
+        "write_file",
+        "edit_file",
+        "job_cancel",
+        "job_status",
+    ] {
+        assert_unavailable(send(name).await, "protocol").await;
+    }
 }
 
 #[actix_web::test]
@@ -696,6 +720,7 @@ async fn unparseable_forwarded_address_falls_back_to_the_peer_ip() {
 async fn assert_unavailable(response: ServiceResponse, code: &str) {
     let body = rpc(response, 3).await;
     assert_eq!(body["result"]["isError"], true);
+    assert!(body["result"].get("structuredContent").is_none());
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     if code == "unavailable" {
         assert!(text.starts_with("sandbox unavailable: "), "{text}");

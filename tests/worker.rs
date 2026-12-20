@@ -523,6 +523,22 @@ impl Files {
 }
 
 #[tokio::test]
+async fn escaped_worker_result_over_frame_limit_returns_a_static_error() {
+    let f = Files::new();
+    f.put("controls", vec![1; 400_000]);
+    let error = f
+        .client
+        .call(
+            "read_files",
+            json!({"files":[{"path":"controls"}],"max_output_bytes":1048576}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Remote {code, message}
+        if code == "too_large" && message == ErrorCode::TooLarge.message()));
+}
+
+#[tokio::test]
 async fn web_fetch_rejects_bad_arguments_and_non_public_literals() {
     let f = Files::new();
     for args in [
@@ -574,18 +590,19 @@ set -eu
 test "$1" = --disable
 while [ "$1" != -- ]; do
     case "$1" in
-        -D) shift; headers=$1 ;;
+        -D) shift; test "$1" = - ;;
         --resolve) shift; pin=$1 ;;
-        --location|-L) exit 1 ;;
+        --max-filesize|--location|-L) exit 1 ;;
     esac
     shift
 done
 test "$pin" = "example.test:443:{ip}"
 case "$2" in
     https://example.test/start)
-        printf 'HTTP/1.1 302 Found\r\nLocation: /end\r\nSet-Cookie: secret\r\n\r\n' > "$headers" ;;
+        printf 'HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 99999999\r\nSet-Cookie: secret\r\n\r\n'
+        exec sleep 30 ;;
     https://example.test/end)
-        printf 'HTTP/2 200\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' > "$headers"
+        printf 'HTTP/2 200\r\nContent-Type: text/html; charset=utf-8\r\n\r\n'
         printf '<script>secret</script><p>A &amp; B</p><div>%s</div>' '{}' ;;
     *) exit 1 ;;
 esac
@@ -874,6 +891,20 @@ async fn group_gone((leader, child): (i32, i32)) {
                 let group = unsafe { libc::getpgid(pid) };
                 if group > 0 && group != leader {
                     break;
+                }
+                // An unreaped orphan still has a PID but cannot run. The
+                // command name in /proc stat may itself contain parentheses.
+                #[cfg(target_os = "linux")]
+                match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat)
+                        if stat
+                            .rsplit_once(')')
+                            .is_some_and(|(_, rest)| rest.starts_with(" Z ")) =>
+                    {
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    _ => {}
                 }
                 sleep(Duration::from_millis(10)).await;
             }
