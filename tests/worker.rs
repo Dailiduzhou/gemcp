@@ -1198,6 +1198,16 @@ async fn paths_links_special_files_and_no_host_path_disclosure() {
     f.put("nested/file", "safe");
     symlink("nested", root.join("alias")).unwrap();
     symlink("nested/file", root.join("local")).unwrap();
+    for path in ["local", "alias/file"] {
+        let r = f.run("read_files", json!({"files":[{"path":path}]})).await;
+        assert_eq!(r["structured"]["files"][0]["content"], "safe");
+        f.error(
+            "write_file",
+            json!({"path":path,"mode":"overwrite","content":"bad"}),
+            "not_regular_file",
+        )
+        .await;
+    }
     let fifo = std::ffi::CString::new(root.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: fifo is a valid NUL-terminated temporary path.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
@@ -1369,7 +1379,7 @@ async fn ranges_hash_partial_failures_and_continuation() {
         files[0]["end_line"].as_u64().unwrap() + 1
     );
     assert_eq!(files[1]["skipped"], true);
-    f.put("long", format!("{}界", "a".repeat(8191)));
+    f.put("long", format!("{}界\nlast\n", "a".repeat(8191)));
     let r = f
         .run(
             "read_files",
@@ -1377,7 +1387,64 @@ async fn ranges_hash_partial_failures_and_continuation() {
         )
         .await;
     assert_eq!(r["structured"]["files"][0]["line_truncated"], true);
+    assert!(
+        r["text"]
+            .as_str()
+            .unwrap()
+            .contains("remainder of line omitted")
+    );
     assert!(r["text"].as_str().unwrap().ends_with("[truncated]"));
+    let next = &r["structured"]["files"][0]["next_line"];
+    assert_eq!(next, 2);
+    let resumed = f
+        .run(
+            "read_files",
+            json!({"files":[{"path":"long","start_line":next}],"max_output_bytes":1024}),
+        )
+        .await;
+    let item = &resumed["structured"]["files"][0];
+    assert_eq!(item["content"], "last\n");
+    assert_eq!(item["truncated"], false);
+    assert!(item.get("next_line").is_none());
+
+    // Leave too little room even for the second file's header.
+    f.put("first", "x".repeat(830));
+    let result = f.run("read_files", json!({"files":[{"path":"first"},{"path":"dir/text","start_line":2}],"max_output_bytes":1024})).await;
+    let second = &result["structured"]["files"][1];
+    assert_eq!(second["line_truncated"], true);
+    assert_eq!(second["content"], "");
+    assert_eq!(second["next_line"], 3);
+    assert!(
+        result["text"]
+            .as_str()
+            .unwrap()
+            .contains("remainder of line omitted")
+    );
+}
+
+#[tokio::test]
+async fn oversized_reads_are_per_file_and_edits_leave_the_file_alone() {
+    let f = Files::new();
+    let file = fs::File::create(f.dir.path().join("large")).unwrap();
+    file.set_len(33 * 1024 * 1024).unwrap();
+    f.put("small", "ok");
+    let result = f
+        .run(
+            "read_files",
+            json!({"files":[{"path":"large","end_line":1},{"path":"small"}]}),
+        )
+        .await;
+    let files = &result["structured"]["files"];
+    assert_eq!(files[0]["error"], "too_large");
+    assert!(files[0].get("hash").is_none());
+    assert_eq!(files[1]["content"], "ok");
+    f.error(
+        "edit_file",
+        json!({"path":"large","edits":[{"old_text":"x","new_text":"y"}]}),
+        "too_large",
+    )
+    .await;
+    assert_eq!(file.metadata().unwrap().len(), 33 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -1459,9 +1526,37 @@ async fn atomic_edits_validate_original_and_return_context_hunks() {
     );
     let actual = fs::read_to_string(f.dir.path().join("file")).unwrap();
     assert!(actual.starts_with("aaa\nten\nextra\n") && actual.ends_with("done\n"));
-    let truncated=f.run("edit_file",json!({"path":"file","edits":[edit("done",&"界".repeat(2000))],"max_output_bytes":1024})).await;
+    let truncated=f.run("edit_file",json!({"path":"file","edits":[edit("done",&"界".repeat(100_000))],"max_output_bytes":1024})).await;
     assert_eq!(truncated["structured"]["diff_truncated"], true);
+    assert!(truncated["text"].as_str().unwrap().len() <= 1024);
     assert!(truncated["text"].as_str().unwrap().contains("[truncated:"));
+    assert!(fs::metadata(f.dir.path().join("file")).unwrap().len() >= 300_000);
+}
+
+#[tokio::test]
+async fn snapshot_rejects_external_git_directory_and_gitfile() {
+    let f = Files::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("refs/heads")).unwrap();
+    fs::create_dir(outside.path().join("objects")).unwrap();
+    fs::write(outside.path().join("HEAD"), "ref: refs/heads/outside\n").unwrap();
+    let git = f.dir.path().join(".git");
+    std::os::unix::fs::symlink(outside.path(), &git).unwrap();
+    for link in [true, false] {
+        if !link {
+            fs::remove_file(&git).unwrap();
+            fs::write(&git, format!("gitdir: {}\n", outside.path().display())).unwrap();
+        }
+        let result = f.run("workspace_snapshot", json!({})).await;
+        assert!(result["structured"].get("git").is_none());
+        assert!(
+            result["text"]
+                .as_str()
+                .unwrap()
+                .contains("git: unavailable")
+        );
+        assert!(!result.to_string().contains("outside"));
+    }
 }
 
 #[tokio::test]

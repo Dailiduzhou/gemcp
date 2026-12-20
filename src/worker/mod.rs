@@ -45,6 +45,7 @@ pub(crate) struct WorkerState {
     workspace: Option<workspace::Workspace>,
     max_output_bytes: usize,
     writes: Arc<tokio::sync::Mutex<()>>,
+    file_slots: Arc<tokio::sync::Semaphore>,
     jobs: Arc<jobs::JobManager>,
     #[cfg(test)]
     pub(crate) web_fixture: Option<(PathBuf, std::net::IpAddr)>,
@@ -59,6 +60,7 @@ impl WorkerState {
             workspace: workspace::Workspace::new(&cfg.workspace_dir).ok(),
             max_output_bytes: cfg.max_output_bytes,
             writes: Arc::default(),
+            file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             jobs: jobs::JobManager::new(cfg),
             #[cfg(test)]
             web_fixture: None,

@@ -4,7 +4,7 @@ use super::{
         Error::{self, *},
         Result, parse, success,
     },
-    workspace::{Target, Workspace, excluded, relative},
+    workspace::{Target, Workspace, excluded, git_directory, git_file, relative},
 };
 use crate::protocol::truncate_text;
 use globset::Glob;
@@ -13,14 +13,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
+    fmt::{self, Write as _},
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
 
 pub(super) async fn execute(state: Arc<WorkerState>, op: String, mut args: Value) -> Value {
     let limit = args
@@ -40,7 +41,7 @@ pub(super) async fn execute(state: Arc<WorkerState>, op: String, mut args: Value
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || {
+    blocking(state.file_slots.clone(), move || {
         let _guard = guard;
         let ws = state.workspace.as_ref().ok_or(NotFound)?;
         match op.as_str() {
@@ -53,8 +54,22 @@ pub(super) async fn execute(state: Arc<WorkerState>, op: String, mut args: Value
         }
     })
     .await
-    .unwrap_or(Err(Internal))
     .unwrap_or_else(Error::response)
+}
+
+async fn blocking<T: Send + 'static>(
+    slots: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = slots.acquire_owned().await.map_err(|_| Internal)?;
+    tokio::task::spawn_blocking(move || {
+        // Dropping a timed-out request cannot cancel an active blocking task.
+        // Keep its slot until the task actually exits.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .unwrap_or(Err(Internal))
 }
 
 const NOTICE: &str = "[truncated]";
@@ -87,13 +102,11 @@ fn list(ws: &Workspace, args: List, budget: usize) -> Result<Value> {
     }
     let mut text = String::new();
     let mut entries = vec![];
-    let mut truncated = false;
-    ws.walk(&path, |name| {
+    let truncated = ws.walk(&path, |name| {
         if glob.as_ref().is_some_and(|g| !g.is_match(name)) {
             return true;
         }
         if entries.len() == limit || text.len() + name.len() + 1 + NOTICE.len() > budget {
-            truncated = true;
             return false;
         }
         text.push_str(name);
@@ -124,7 +137,12 @@ fn binary(bytes: &[u8]) -> bool {
 
 fn read_capped(target: &Target, max: usize) -> Result<Vec<u8>> {
     let file = target.open(libc::O_RDONLY)?;
-    let mut data = Vec::new();
+    let len = file.metadata()?.len();
+    if len > max as u64 {
+        return Err(TooLarge);
+    }
+    // Recheck the bound while reading in case the file grows after stat.
+    let mut data = Vec::with_capacity(len as usize);
     file.take(max as u64 + 1).read_to_end(&mut data)?;
     if data.len() > max {
         return Err(TooLarge);
@@ -145,6 +163,10 @@ struct Search {
 }
 
 fn search(ws: &Workspace, args: Search, limit: usize) -> Result<Value> {
+    search_bounded(ws, args, limit, 5_000)
+}
+
+fn search_bounded(ws: &Workspace, args: Search, limit: usize, max_files: usize) -> Result<Value> {
     let context = args.context_lines;
     if args.query.is_empty() || context > 5 {
         return Err(InvalidArguments);
@@ -167,19 +189,20 @@ fn search(ws: &Workspace, args: Search, limit: usize) -> Result<Value> {
     let mut files_scanned = 0;
     let mut files_skipped = 0;
     let mut oversized = 0;
-    let mut truncated = false;
     let mut scan = |name: &str| {
         const MAX: usize = 2 * 1024 * 1024;
+        // Skipped files cost an open too. Stop walking as soon as we hit the cap.
+        let keep_scanning = files_scanned + files_skipped + 1 < max_files;
         let data = match ws.target(name, false).and_then(|t| read_capped(&t, MAX)) {
             Ok(data) if !binary(&data) => data,
             Err(TooLarge) => {
                 files_skipped += 1;
                 oversized += 1;
-                return true;
+                return keep_scanning;
             }
             _ => {
                 files_skipped += 1;
-                return true;
+                return keep_scanning;
             }
         };
         files_scanned += 1;
@@ -208,7 +231,6 @@ fn search(ws: &Workspace, args: Search, limit: usize) -> Result<Value> {
                 let prefix = format!("{name}{sep}{number}{sep} ");
                 let remaining = limit.saturating_sub(text.len() + prefix.len() + 1 + NOTICE.len());
                 if remaining == 0 {
-                    truncated = true;
                     return false;
                 }
                 let mut end = row.floor_char_boundary(remaining.min(row.len()));
@@ -223,7 +245,6 @@ fn search(ws: &Workspace, args: Search, limit: usize) -> Result<Value> {
                             break;
                         }
                         if end == 0 || !matches.is_empty() {
-                            truncated = true;
                             return false;
                         }
                         end = row.floor_char_boundary(end / 2);
@@ -234,23 +255,23 @@ fn search(ws: &Workspace, args: Search, limit: usize) -> Result<Value> {
                 text.push_str(&row[..end]);
                 text.push('\n');
                 if end < row.len() {
-                    truncated = true;
                     return false;
                 }
             }
         }
-        true
+        keep_scanning
     };
-    if directory {
-        ws.walk(&path, &mut scan)?;
+    let mut truncated = if directory {
+        ws.walk(&path, &mut scan)?
     } else if path
         .rsplit_once('/')
         .is_some_and(|(p, _)| p.split('/').any(excluded))
     {
         files_skipped += 1;
+        false
     } else {
-        scan(&path);
-    }
+        !scan(&path)
+    };
     if truncated {
         text.push_str(NOTICE);
     }
@@ -269,7 +290,6 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write;
     let mut digest = String::from("sha256:");
     for byte in bytes {
         write!(digest, "{byte:02x}").unwrap();
@@ -296,61 +316,7 @@ fn first() -> usize {
     1
 }
 
-// Hash the whole file, keeping only the requested prefix in memory.
-fn read_range(
-    mut file: File,
-    start: usize,
-    end: usize,
-    limit: usize,
-) -> Result<(String, String, bool)> {
-    let mut sha = Sha256::new();
-    let mut buffer = [0; 65536];
-    let mut sample = Vec::new();
-    let mut data = Vec::new();
-    let mut more = false;
-    let mut line = 1;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buffer[..n];
-        sha.update(chunk);
-        if sample.len() < SAMPLE + 3 {
-            sample.extend_from_slice(&chunk[..n.min(SAMPLE + 3 - sample.len())]);
-            if sample.len() == SAMPLE + 3 && binary(&sample) {
-                return Err(BinaryFile);
-            }
-        }
-        if more || line > end {
-            continue;
-        }
-        for part in chunk.split_inclusive(|b| *b == b'\n') {
-            if line > end {
-                break;
-            }
-            if line >= start {
-                let take = part.len().min(limit - data.len());
-                data.extend_from_slice(&part[..take]);
-                if take < part.len() {
-                    more = true;
-                    break;
-                }
-            }
-            if part.ends_with(b"\n") {
-                line += 1;
-            }
-        }
-    }
-    if binary(&sample) {
-        return Err(BinaryFile);
-    }
-    Ok((
-        hex_digest(&sha.finalize()),
-        String::from_utf8_lossy(&data).into_owned(),
-        more,
-    ))
-}
+const LINE_NOTE: &str = "[remainder of line omitted]\n";
 
 fn read_files(ws: &Workspace, args: ReadFiles, limit: usize) -> Result<Value> {
     if !(1..=10).contains(&args.files.len()) {
@@ -383,13 +349,20 @@ fn read_files(ws: &Workspace, args: ReadFiles, limit: usize) -> Result<Value> {
             files.push(json!({"path":path,"skipped":true,"truncated":true}));
             continue;
         }
-        let remaining = limit - text.len() - NOTICE.len();
+        // Reserve a note even if an earlier file consumed nearly the whole response.
+        let remaining = limit.saturating_sub(text.len() + NOTICE.len() + LINE_NOTE.len());
         let result = ws
             .target(&range.path, false)
-            .and_then(|target| target.open(libc::O_RDONLY))
-            .and_then(|file| read_range(file, start, range.end_line.unwrap_or(usize::MAX), limit));
-        let (hash, data, more) = match result {
-            Ok(value) => value,
+            .and_then(|target| read_capped(&target, EDIT_LIMIT))
+            .and_then(|bytes| {
+                if binary(&bytes) {
+                    Err(BinaryFile)
+                } else {
+                    Ok(bytes)
+                }
+            });
+        let bytes = match result {
+            Ok(bytes) => bytes,
             Err(error) => {
                 let code = error.details().0;
                 let header = format!("== {path}: error: {code} ==\n");
@@ -402,23 +375,35 @@ fn read_files(ws: &Workspace, args: ReadFiles, limit: usize) -> Result<Value> {
                 continue;
             }
         };
+        let hash = hash(&bytes);
         let header = |end| format!("== {path} lines {start}-{end} hash {hash} ==\n");
         let mut next = start;
         let mut body = String::new();
         let mut content = String::new();
         let mut line_truncated = false;
-        for raw in data.split_inclusive('\n') {
+        let count = range.end_line.unwrap_or(usize::MAX) - (start - 1);
+        for raw in bytes
+            .split_inclusive(|&b| b == b'\n')
+            .skip(start - 1)
+            .take(count)
+        {
+            // Never decode more than a response's worth of a single long line.
+            let raw = String::from_utf8_lossy(&raw[..raw.len().min(limit)]);
             let line = raw.trim_end_matches('\n');
             let prefix = format!("{next:4}\t");
             let used = header(next).len() + body.len() + prefix.len() + 1;
             if used + line.len() > remaining {
                 truncated = true;
-                if next == start && used < remaining && used + line.len() + NOTICE.len() > limit {
-                    let end = line.floor_char_boundary(remaining - used);
-                    body.push_str(&prefix);
-                    body.push_str(&line[..end]);
-                    body.push('\n');
-                    content.push_str(&line[..end]);
+                if next == start {
+                    // Continuations have line granularity. Even a header that
+                    // cannot fit must not send the caller back to this line.
+                    if used <= remaining {
+                        let end = line.floor_char_boundary(remaining - used);
+                        body.push_str(&prefix);
+                        body.push_str(&line[..end]);
+                        body.push('\n');
+                        content.push_str(&line[..end]);
+                    }
                     line_truncated = true;
                     next += 1;
                 }
@@ -427,10 +412,9 @@ fn read_files(ws: &Workspace, args: ReadFiles, limit: usize) -> Result<Value> {
             body.push_str(&prefix);
             body.push_str(line);
             body.push('\n');
-            content.push_str(raw);
+            content.push_str(&raw);
             next += 1;
         }
-        truncated |= more;
         let end = next - 1;
         if header(end).len() + body.len() <= remaining {
             text.push_str(&header(end));
@@ -439,10 +423,11 @@ fn read_files(ws: &Workspace, args: ReadFiles, limit: usize) -> Result<Value> {
             truncated = true;
         }
         let mut item = json!({"path":path,"hash":hash,"start_line":start,"end_line":end,"content":content,"truncated":truncated});
-        if truncated {
+        if truncated && next > start {
             item["next_line"] = json!(next);
         }
         if line_truncated {
+            text.push_str(LINE_NOTE);
             item["line_truncated"] = json!(true);
         }
         files.push(item);
@@ -585,23 +570,54 @@ fn edit_file(ws: &Workspace, args: EditFile, limit: usize) -> Result<Value> {
         cursor = end;
     }
     updated.push_str(&original[cursor..]);
+    if updated.len() > EDIT_LIMIT {
+        return Err(TooLarge);
+    }
     let hash = hash(updated.as_bytes());
-    let mut text = format!("hash {hash}\n--- a/{path}\n+++ b/{path}\n");
-    diff(&mut text, original, &updated, &spans, limit);
-    let diff_truncated = truncate_text(&mut text, limit);
+    let mut out = DiffBuffer {
+        text: String::new(),
+        limit,
+    };
+    let diff_truncated = writeln!(out, "hash {hash}\n--- a/{path}\n+++ b/{path}")
+        .and_then(|()| diff(&mut out, original, &updated, &spans))
+        .is_err();
     target.replace(updated.as_bytes(), mode, || {
         verify_original(&target, &bytes)
     })?;
     Ok(success(
-        text,
+        out.text,
         json!({"path":path,"hash":hash,"previous_hash":previous_hash,"changes":spans.len(),"diff_truncated":diff_truncated}),
     ))
+}
+
+struct DiffBuffer {
+    text: String,
+    limit: usize,
+}
+
+impl fmt::Write for DiffBuffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if s.len() <= self.limit - self.text.len() {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        const SUFFIX: &str = "\n[truncated: remaining diff omitted]";
+        let end = self.limit.saturating_sub(SUFFIX.len());
+        if self.text.len() > end {
+            self.text.truncate(self.text.floor_char_boundary(end));
+        } else {
+            self.text
+                .push_str(&s[..s.floor_char_boundary(end - self.text.len())]);
+        }
+        self.text.push_str(SUFFIX);
+        Err(fmt::Error)
+    }
 }
 
 // Expand each pair of byte spans to complete lines. Unchanged bytes between
 // those spans are identical on both sides, including their newline boundaries.
 type Span = std::ops::Range<usize>;
-fn diff(out: &mut String, old: &str, new: &str, spans: &[(Span, Span)], limit: usize) {
+fn diff(out: &mut DiffBuffer, old: &str, new: &str, spans: &[(Span, Span)]) -> fmt::Result {
     fn start(s: &str, pos: usize) -> usize {
         s[..pos].rfind('\n').map_or(0, |i| i + 1)
     }
@@ -611,14 +627,15 @@ fn diff(out: &mut String, old: &str, new: &str, spans: &[(Span, Span)], limit: u
     fn lines(s: &str) -> usize {
         s.split_inclusive('\n').count()
     }
-    fn emit(out: &mut String, prefix: char, part: &str) {
+    fn emit(out: &mut DiffBuffer, prefix: char, part: &str) -> fmt::Result {
         for line in part.split_inclusive('\n') {
-            out.push(prefix);
-            out.push_str(line);
+            out.write_char(prefix)?;
+            out.write_str(line)?;
             if !line.ends_with('\n') {
-                out.push_str("\n\\ No newline at end of file\n");
+                out.write_str("\n\\ No newline at end of file\n")?;
             }
         }
+        Ok(())
     }
     let mut blocks: Vec<(Span, Span)> = vec![];
     for (a, b) in spans {
@@ -638,7 +655,7 @@ fn diff(out: &mut String, old: &str, new: &str, spans: &[(Span, Span)], limit: u
     }
     let mut i = 0;
     let (mut old_pos, mut new_pos, mut old_lines, mut new_lines) = (0, 0, 0, 0);
-    while i < blocks.len() && out.len() <= limit {
+    while i < blocks.len() {
         let (first, second) = &blocks[i];
         let mut j = i;
         while j + 1 < blocks.len() && lines(&old[blocks[j].0.end..blocks[j + 1].0.start]) <= 6 {
@@ -657,25 +674,27 @@ fn diff(out: &mut String, old: &str, new: &str, spans: &[(Span, Span)], limit: u
         new_lines += lines(&new[new_pos..new_lo]);
         let n = lines(&old[lo..hi]);
         let m = lines(&new[new_lo..new_hi]);
-        out.push_str(&format!(
-            "@@ -{},{n} +{},{m} @@\n",
+        writeln!(
+            out,
+            "@@ -{},{n} +{},{m} @@",
             old_lines + usize::from(n > 0),
             new_lines + usize::from(m > 0)
-        ));
+        )?;
         let mut pos = lo;
         for (a, b) in &blocks[i..=j] {
-            emit(out, ' ', &old[pos..a.start]);
-            emit(out, '-', &old[a.clone()]);
-            emit(out, '+', &new[b.clone()]);
+            emit(out, ' ', &old[pos..a.start])?;
+            emit(out, '-', &old[a.clone()])?;
+            emit(out, '+', &new[b.clone()])?;
             pos = a.end;
         }
-        emit(out, ' ', &old[pos..hi]);
+        emit(out, ' ', &old[pos..hi])?;
         old_lines += n;
         new_lines += m;
         old_pos = hi;
         new_pos = new_hi;
         i = j + 1;
     }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -687,29 +706,37 @@ struct Snapshot {
 
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/opt/cargo/bin";
 
-async fn probe(program: &str, args: &[&str], cwd: &Path, seconds: u64) -> Option<String> {
+fn probe_command(program: &str) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
-        .env("PATH", SYSTEM_PATH)
+        .env(
+            "PATH",
+            if program == "git" {
+                "/usr/bin:/bin"
+            } else {
+                SYSTEM_PATH
+            },
+        )
         .env("HOME", "/tmp")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("GIT_SSH_COMMAND", "false")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .current_dir(cwd)
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if program == "git" && args.first() == Some(&"-C") {
-        command
-            .env("GIT_DIR", cwd.join(".git"))
-            .env("GIT_WORK_TREE", cwd);
-    }
+    command
+}
+
+async fn probe(command: &mut Command, seconds: u64) -> Option<String> {
     timeout(Duration::from_secs(seconds), async {
         let mut child = command.spawn().ok()?;
         let mut output = vec![];
@@ -729,104 +756,112 @@ async fn probe(program: &str, args: &[&str], cwd: &Path, seconds: u64) -> Option
     .ok()?
 }
 
-async fn git_status(dir: &Path) -> Option<String> {
-    // Never let Git discover a parent repository, follow a gitdir pointer,
-    // or load external filters from local configuration.
-    let git = dir.join(".git");
-    if !git.symlink_metadata().ok()?.is_dir()
-        || git.join("commondir").symlink_metadata().is_ok()
-        || [
-            "config",
-            "HEAD",
-            "index",
-            "objects",
-            "refs",
-            "config.worktree",
-        ]
-        .iter()
-        .any(|name| {
-            git.join(name)
-                .symlink_metadata()
-                .is_ok_and(|m| !m.is_file() && !m.is_dir())
-        })
-    {
-        return None;
+// Git has no switch to skip just the repository config. A separate gitdir
+// prevents config reloads (including arbitrary filter.<name>.clean commands)
+// between validation and status. Only copy the metadata needed for HEAD and
+// the index, never config, hooks, or a gitdir/commondir pointer.
+fn snapshot_gitdir(dir: &File) -> Result<tempfile::TempDir> {
+    let git = git_directory(dir)?;
+    let private = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    if !private.path().is_absolute() {
+        return Err(OutsideWorkspace);
     }
-    let root = dir.to_str()?;
-    let keys = probe(
-        "git",
-        &[
-            "-C",
-            root,
-            "config",
-            "--local",
-            "--no-includes",
-            "--name-only",
-            "--list",
-        ],
-        dir,
-        2,
-    )
-    .await?;
-    if keys.lines().any(|key| {
-        let key = key.to_ascii_lowercase();
-        key.starts_with("filter.")
-            || key.starts_with("include")
-            || key == "core.worktree"
-            || key == "extensions.worktreeconfig"
-    }) {
-        return None;
+    fs::create_dir(private.path().join("refs"))?;
+    let mut head = String::new();
+    git_file(&git, "HEAD")?
+        .take(4097)
+        .read_to_string(&mut head)?;
+    if head.len() > 4096 {
+        return Err(TooLarge);
     }
-    probe(
-        "git",
-        &[
-            "-C",
-            root,
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "diff.ignoreSubmodules=all",
-            "status",
-            "--porcelain=v1",
-            "-b",
-            "--ignore-submodules=all",
-        ],
-        dir,
-        5,
-    )
-    .await
+    fs::write(private.path().join("HEAD"), &head)?;
+    let copy_optional = |name: &str, max: u64| -> Result<()> {
+        let src = match git_file(&git, name) {
+            Err(NotFound) => return Ok(()),
+            file => file?,
+        };
+        let dest = private.path().join(name);
+        fs::create_dir_all(dest.parent().ok_or(OutsideWorkspace)?)?;
+        if io::copy(&mut src.take(max + 1), &mut File::create_new(dest)?)? > max {
+            return Err(TooLarge);
+        }
+        Ok(())
+    };
+    if let Some(branch) = head.trim().strip_prefix("ref: ") {
+        if !branch.starts_with("refs/heads/") || relative(branch)? != branch {
+            return Err(NotRegularFile);
+        }
+        copy_optional(branch, 4096)?;
+    }
+    copy_optional("packed-refs", 2 * 1024 * 1024)?;
+    copy_optional("info/exclude", 1024 * 1024)?;
+    copy_optional("index", EDIT_LIMIT as u64)?;
+    Ok(private)
+}
+
+async fn git_status(dir: File, git: tempfile::TempDir) -> Option<String> {
+    let mut command = probe_command("git");
+    command
+        .env("GIT_DIR", git.path())
+        .env("GIT_WORK_TREE", ".")
+        .env("GIT_OBJECT_DIRECTORY", ".git/objects")
+        .args(["--no-optional-locks"]);
+    for setting in [
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+        "core.pager=cat",
+        "core.editor=false",
+        "core.sshCommand=false",
+        "diff.external=false",
+        "core.attributesFile=/dev/null",
+        "protocol.file.allow=never",
+        "diff.ignoreSubmodules=all",
+    ] {
+        command.args(["-c", setting]);
+    }
+    command.args(["status", "--porcelain=v1", "-b", "--ignore-submodules=all"]);
+    // SAFETY: the closure owns the directory through spawn. Only fchdir
+    // and errno access run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(dir.as_raw_fd()) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    probe(&mut command, 5).await
 }
 
 async fn snapshot(state: Arc<WorkerState>, args: Value, limit: usize) -> Result<Value> {
     let args: Snapshot = parse(args)?;
     let path = relative(&args.path)?;
-    let writes = state.writes.clone();
-    let (dir, entries) = tokio::task::spawn_blocking(move || {
+    let guard = state.writes.clone().lock_owned().await;
+    let (dir, entries, clipped, git) = blocking(state.file_slots.clone(), move || {
         let ws = state.workspace.as_ref().ok_or(NotFound)?;
-        if !ws.traversal(&path)? || path.split('/').any(excluded) {
-            return Err(InvalidArguments);
-        }
-        Ok((ws.root.join(&path), ws.entries(&path)?))
+        let dir = ws.snapshot_dir(&path)?;
+        let (entries, clipped) = Workspace::entries(&dir, &path)?;
+        let git = snapshot_gitdir(&dir).ok();
+        Ok((dir, entries, clipped, git))
     })
-    .await
-    .map_err(|_| Internal)??;
+    .await?;
     let mut probes = tokio::task::JoinSet::new();
     for tool in [
         "bash", "git", "rg", "fd", "python3", "uv", "rustc", "cargo", "clang",
     ] {
         probes.spawn(async move {
-            let version = probe(tool, &["--version"], Path::new("/"), 2).await?;
+            let version = probe(probe_command(tool).current_dir("/").arg("--version"), 2).await?;
             Some((tool, version.lines().next()?.to_owned()))
         });
     }
-    let status = {
-        // Keep file-tool writes from changing Git configuration between
-        // the safety checks and the status invocation.
-        let _guard = writes.lock().await;
-        git_status(&dir).await
+    let status = match git {
+        Some(git) => git_status(dir, git).await,
+        None => None,
     };
+    drop(guard);
     let mut versions = std::collections::BTreeMap::new();
     while let Some(Ok(result)) = probes.join_next().await {
         if let Some((name, version)) = result {
@@ -838,7 +873,7 @@ async fn snapshot(state: Arc<WorkerState>, args: Value, limit: usize) -> Result<
     let mut git = vec![];
     let mut tools = std::collections::BTreeMap::new();
     let mut text = String::new();
-    let mut truncated = entries.len() > 100;
+    let mut truncated = clipped || entries.len() > 100;
     let mut push = |line: &str| {
         if text.len() + line.len() + 1 + NOTICE.len() > limit {
             truncated = true;
@@ -904,4 +939,71 @@ async fn snapshot(state: Arc<WorkerState>, args: Value, limit: usize) -> Result<
         structured["git"] = json!(git);
     }
     Ok(success(text, structured))
+}
+
+#[test]
+fn scan_budget_counts_skips_and_nonmatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::new(dir.path()).unwrap();
+    for (name, content) in [("a", "\0"), ("b", "miss"), ("c", "hit")] {
+        fs::write(dir.path().join(name), content).unwrap();
+    }
+    let args = parse(json!({"query":"hit"})).unwrap();
+    let result = search_bounded(&ws, args, 1024, 2).unwrap();
+    let data = &result["structured"];
+    assert_eq!(data["files_scanned"], 1);
+    assert_eq!(data["files_skipped"], 1);
+    assert_eq!(data["matches"], json!([]));
+    assert_eq!(data["truncated"], true);
+}
+
+#[tokio::test]
+async fn cancelled_request_keeps_its_slot_until_blocking_work_finishes() {
+    let slots = Arc::new(Semaphore::new(1));
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let task = tokio::spawn(blocking(slots.clone(), move || {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Internal)
+    }));
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 0);
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(2), blocking(slots, || Ok(())))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn git_status_uses_original_directory_after_replacement() {
+    if probe(probe_command("git").current_dir("/").arg("--version"), 2)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/fixture\n").unwrap();
+    fs::write(repo.join("original"), "").unwrap();
+    let ws = Workspace::new(root.path()).unwrap();
+    let dir = ws.snapshot_dir("repo").unwrap();
+    let git = snapshot_gitdir(&dir).unwrap();
+    // A config reload would now fail. A path-based chdir would see the decoy.
+    fs::write(repo.join(".git/config"), "[invalid").unwrap();
+    fs::rename(&repo, root.path().join("moved")).unwrap();
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("decoy"), "").unwrap();
+    let status = git_status(dir, git).await.unwrap();
+    assert!(
+        status.contains("fixture") && status.contains("?? original"),
+        "{status}"
+    );
+    assert!(!status.contains("decoy"));
 }

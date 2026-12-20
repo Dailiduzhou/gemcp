@@ -1,6 +1,5 @@
-//! Pin the workspace and descend one component at a time. Canonicalization
-//! checks the requested destination; descriptor-relative operations keep a
-//! later symlink swap from redirecting the actual open or rename.
+//! Resolve paths from a pinned workspace. Canonicalization permits reads
+//! through internal links. The actual opens never follow links.
 use std::{
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions, Permissions},
@@ -9,7 +8,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{OpenOptionsExt, PermissionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
     path::{Component, Path, PathBuf},
@@ -21,11 +20,13 @@ use super::tool::{
 };
 
 pub(super) struct Workspace {
-    pub root: PathBuf,
+    root: PathBuf,
     dir: File,
 }
 
-pub(super) struct Target {
+pub(super) struct Target<'a> {
+    workspace: &'a Workspace,
+    local: PathBuf,
     parent: File,
     name: CString,
 }
@@ -35,6 +36,9 @@ pub(super) struct Entry {
     pub directory: bool,
     pub size: u64,
 }
+
+const DIRECTORY_LIMIT: usize = 10_000;
+const WALK_LIMIT: usize = 50_000;
 
 pub(super) fn excluded(name: &str) -> bool {
     matches!(
@@ -72,6 +76,7 @@ impl From<io::Error> for Error {
             io::ErrorKind::AlreadyExists => AlreadyExists,
             io::ErrorKind::IsADirectory => IsDirectory,
             io::ErrorKind::NotADirectory => NotRegularFile,
+            _ if err.raw_os_error() == Some(libc::EXDEV) => OutsideWorkspace,
             _ if err.raw_os_error() == Some(libc::ELOOP) => NotRegularFile,
             _ => Internal,
         }
@@ -85,11 +90,7 @@ fn component(bytes: &[u8]) -> Result<CString> {
     CString::new(bytes).map_err(|_| OutsideWorkspace)
 }
 
-fn open_at(parent: &File, name: &CStr, flags: i32) -> Result<File> {
-    open_with_mode(parent, name, flags, 0o644)
-}
-
-fn open_with_mode(parent: &File, name: &CStr, flags: i32, mode: libc::c_int) -> Result<File> {
+fn open_at(parent: &File, name: &CStr, flags: i32, mode: libc::c_int) -> Result<File> {
     // SAFETY: name is a single NUL-terminated component, parent is borrowed
     // throughout, and a successful open transfers one new descriptor.
     let fd = unsafe {
@@ -104,6 +105,101 @@ fn open_with_mode(parent: &File, name: &CStr, flags: i32, mode: libc::c_int) -> 
         return Err(io::Error::last_os_error().into());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// Always resolve the entire validated path from the root, including the
+// filename. Starting openat2 at a previously opened parent loses confinement
+// if that parent has since been moved out of the workspace.
+fn open_beneath(root: &File, path: &Path, flags: i32, mode: i32) -> Result<File> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| OutsideWorkspace)?;
+        // SAFETY: open_how consists of integer fields, with zero required for
+        // any extensions and for mode unless a file is being created.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+        if flags & libc::O_CREAT != 0 {
+            how.mode = mode as u64;
+        }
+        how.resolve =
+            libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+        // SAFETY: both pointers and the root descriptor live through the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: a successful openat2 transfers one new descriptor.
+            return Ok(unsafe { File::from_raw_fd(fd as i32) });
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return Err(err.into());
+        }
+    }
+    // Non-Linux and older Linux kernels can reject symlink swaps but cannot
+    // prevent an already opened ancestor moving outside the root mid-walk.
+    let mut dir = root.try_clone()?;
+    let mut parts = path.iter().peekable();
+    while let Some(part) = parts.next() {
+        let name = component(part.as_bytes())?;
+        if parts.peek().is_none() {
+            return open_at(&dir, &name, flags, mode);
+        }
+        dir = open_at(&dir, &name, libc::O_DIRECTORY, 0)?;
+    }
+    Err(OutsideWorkspace)
+}
+
+/// Git metadata is always relative to the pinned snapshot, without links.
+pub(super) fn git_directory(dir: &File) -> Result<File> {
+    let git = open_beneath(dir, Path::new(".git"), libc::O_DIRECTORY, 0)?;
+    if !matches!(stat_at(&git, c"commondir"), Err(NotFound)) {
+        return Err(NotRegularFile);
+    }
+    for name in [c"objects", c"refs"] {
+        if stat_at(&git, name)?.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(NotRegularFile);
+        }
+    }
+    for name in [c"config", c"config.worktree"] {
+        match stat_at(&git, name) {
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => (),
+            Err(NotFound) => (),
+            _ => return Err(NotRegularFile),
+        }
+    }
+    Ok(git)
+}
+
+pub(super) fn git_file(git: &File, path: &str) -> Result<File> {
+    let path = relative(path)?;
+    let path = Path::new(&path);
+    let parent = open_beneath(
+        git,
+        path.parent().ok_or(OutsideWorkspace)?,
+        libc::O_DIRECTORY,
+        0,
+    )?;
+    let name = component(path.file_name().ok_or(NotRegularFile)?.as_bytes())?;
+    if stat_at(&parent, &name)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(NotRegularFile);
+    }
+    let file = open_beneath(git, path, libc::O_RDONLY, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(NotRegularFile);
+    }
+    Ok(file)
 }
 
 fn stat_at(parent: &File, name: &CStr) -> Result<libc::stat> {
@@ -135,30 +231,29 @@ impl Workspace {
 
     fn directory(&self, relative: &Path) -> Result<File> {
         // Open "." separately so successive scans don't share a directory offset.
-        let mut dir = open_at(&self.dir, c".", libc::O_DIRECTORY)?;
-        for name in relative.iter() {
-            if name == "." {
-                continue;
-            }
-            dir = open_at(&dir, &component(name.as_bytes())?, libc::O_DIRECTORY)?;
-        }
-        Ok(dir)
+        open_beneath(&self.dir, relative, libc::O_DIRECTORY, 0)
     }
 
     /// Keep the directory pinned through fchdir in the child. No component
     /// may redirect the command, even to a different workspace directory.
     pub fn command_dir(&self, path: &str) -> Result<File> {
         let path = relative(path)?;
-        let mut dir = self.dir.try_clone()?;
-        for name in Path::new(&path).iter() {
-            let name = component(name.as_bytes())?;
-            match stat_at(&dir, &name)?.st_mode & libc::S_IFMT {
-                libc::S_IFLNK => return Err(OutsideWorkspace),
-                libc::S_IFDIR => dir = open_at(&dir, &name, libc::O_DIRECTORY)?,
-                _ => return Err(InvalidArguments),
+        match self.directory(Path::new(&path)) {
+            Err(NotRegularFile) => {
+                // Preserve the command API's distinct link and non-directory errors.
+                let mut dir = self.dir.try_clone()?;
+                for part in Path::new(&path).iter() {
+                    let name = component(part.as_bytes())?;
+                    match stat_at(&dir, &name)?.st_mode & libc::S_IFMT {
+                        libc::S_IFLNK => return Err(OutsideWorkspace),
+                        libc::S_IFDIR => dir = open_at(&dir, &name, libc::O_DIRECTORY, 0)?,
+                        _ => return Err(InvalidArguments),
+                    }
+                }
+                Err(NotRegularFile)
             }
+            result => result,
         }
-        Ok(dir)
     }
 
     /// Traversal roots must not follow links, even to another workspace directory.
@@ -185,7 +280,15 @@ impl Workspace {
         }
     }
 
-    pub fn target(&self, path: &str, write: bool) -> Result<Target> {
+    pub fn snapshot_dir(&self, path: &str) -> Result<File> {
+        let path = relative(path)?;
+        if path.split('/').any(excluded) || !self.traversal(&path)? {
+            return Err(InvalidArguments);
+        }
+        self.directory(Path::new(&path))
+    }
+
+    pub fn target(&self, path: &str, write: bool) -> Result<Target<'_>> {
         let path = relative(path)?;
         if path == "." {
             return Err(IsDirectory);
@@ -194,6 +297,9 @@ impl Workspace {
         for part in Path::new(&path).parent().ok_or(OutsideWorkspace)?.iter() {
             parent.push(part);
             let meta = fs::symlink_metadata(&parent)?;
+            if write && meta.is_symlink() {
+                return Err(NotRegularFile);
+            }
             parent = parent.canonicalize().map_err(|e| {
                 if meta.is_symlink() {
                     NotRegularFile
@@ -219,19 +325,27 @@ impl Workspace {
             .map_err(|_| OutsideWorkspace)?;
         let parent = self.directory(local.parent().ok_or(IsDirectory)?)?;
         let name = component(local.file_name().ok_or(IsDirectory)?.as_bytes())?;
-        let target = Target { parent, name };
+        let target = Target {
+            workspace: self,
+            local: local.to_owned(),
+            parent,
+            name,
+        };
         if target.mode()?.is_none() && !write {
             return Err(NotFound);
         }
         Ok(target)
     }
 
-    pub fn entries(&self, path: &str) -> Result<Vec<Entry>> {
-        if path.split('/').any(excluded) {
-            return Ok(vec![]);
-        }
-        let dir = self.directory(Path::new(path))?;
+    pub fn entries(dir: &File, path: &str) -> Result<(Vec<Entry>, bool)> {
+        let mut budget = DIRECTORY_LIMIT;
+        Self::read_entries(dir, path, &mut budget)
+    }
+
+    fn read_entries(dir: &File, path: &str, budget: &mut usize) -> Result<(Vec<Entry>, bool)> {
+        let mut remaining = DIRECTORY_LIMIT;
         let mut entries = vec![];
+        let mut truncated = false;
         let stream = DirectoryStream::new(dir.try_clone()?)?;
         loop {
             // SAFETY: the stream is exclusively owned and the name is copied
@@ -241,11 +355,18 @@ impl Workspace {
                 break;
             }
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let Ok(s) = name.to_str() else { continue };
-            if matches!(s, "." | "..") {
+            if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let Ok(stat) = stat_at(&dir, name) else {
+            // Count even ignored entries, before allocating or doing a stat.
+            if remaining == 0 || *budget == 0 {
+                truncated = true;
+                break;
+            }
+            remaining -= 1;
+            *budget -= 1;
+            let Ok(s) = name.to_str() else { continue };
+            let Ok(stat) = stat_at(dir, name) else {
                 continue;
             };
             let directory = match stat.st_mode & libc::S_IFMT {
@@ -268,21 +389,35 @@ impl Workspace {
             });
         }
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(entries)
+        Ok((entries, truncated))
     }
 
-    pub fn walk(&self, path: &str, mut visit: impl FnMut(&str) -> bool) -> Result<()> {
-        let mut stack = self.entries(path)?;
+    /// Return true if either the traversal or the visitor stopped early.
+    pub fn walk(&self, path: &str, mut visit: impl FnMut(&str) -> bool) -> Result<bool> {
+        if path.split('/').any(excluded) {
+            return Ok(false);
+        }
+        // Also bound the aggregate stack for deep trees of wide directories.
+        let mut remaining = WALK_LIMIT;
+        let (mut stack, mut truncated) =
+            Self::read_entries(&self.directory(Path::new(path))?, path, &mut remaining)?;
         stack.reverse();
         while let Some(entry) = stack.pop() {
             if entry.directory {
-                let children = self.entries(entry.path.trim_end_matches('/'))?;
+                let path = entry.path.trim_end_matches('/');
+                if remaining == 0 || path.len() > 4096 {
+                    truncated = true;
+                    continue;
+                }
+                let dir = self.directory(Path::new(path))?;
+                let (children, clipped) = Self::read_entries(&dir, path, &mut remaining)?;
+                truncated |= clipped;
                 stack.extend(children.into_iter().rev());
             } else if !visit(&entry.path) {
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(truncated)
     }
 }
 
@@ -309,7 +444,16 @@ impl Drop for DirectoryStream {
     }
 }
 
-impl Target {
+impl Target<'_> {
+    fn check_parent(&self, parent: &Path) -> Result<()> {
+        let current = self.workspace.directory(parent)?.metadata()?;
+        let pinned = self.parent.metadata()?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(Conflict);
+        }
+        Ok(())
+    }
+
     pub fn mode(&self) -> Result<Option<u32>> {
         let stat = match stat_at(&self.parent, &self.name) {
             Err(NotFound) => return Ok(None),
@@ -326,7 +470,7 @@ impl Target {
 
     pub fn open(&self, flags: i32) -> Result<File> {
         self.mode()?;
-        let file = open_at(&self.parent, &self.name, flags)?;
+        let file = open_beneath(&self.workspace.dir, &self.local, flags, 0o644)?;
         if !file.metadata()?.is_file() {
             return Err(NotRegularFile);
         }
@@ -340,9 +484,12 @@ impl Target {
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let tmp = component(format!(".gemcp-{:032x}", rand::random::<u128>()).as_bytes())?;
-        let mut file = open_with_mode(
-            &self.parent,
-            &tmp,
+        let parent = self.local.parent().ok_or(OutsideWorkspace)?;
+        self.check_parent(parent)?;
+        let tmp_path = parent.join(std::ffi::OsStr::from_bytes(tmp.as_bytes()));
+        let mut file = open_beneath(
+            &self.workspace.dir,
+            &tmp_path,
             libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
             0o600,
         )?;
@@ -352,6 +499,15 @@ impl Target {
             file.set_permissions(Permissions::from_mode(mode))?;
             self.mode()?;
             verify()?;
+            // renameat has no RESOLVE_BENEATH equivalent. Revalidate the
+            // parent, then check the named inode immediately before publishing.
+            self.check_parent(parent).map_err(|_| Conflict)?;
+            let opened = file.metadata()?;
+            let named = stat_at(&self.parent, &tmp).map_err(|_| Conflict)?;
+            #[allow(clippy::unnecessary_cast)]
+            if named.st_dev as u64 != opened.dev() || named.st_ino as u64 != opened.ino() {
+                return Err(Conflict);
+            }
             // SAFETY: both names are single components relative to the same
             // pinned directory. renameat never dereferences the destination.
             if unsafe { libc::renameat(dir, tmp.as_ptr(), dir, self.name.as_ptr()) } != 0 {
@@ -366,5 +522,87 @@ impl Target {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_and_link_errno_are_safe_errors() {
+        assert_eq!(
+            Error::from(io::Error::from_raw_os_error(libc::EXDEV)),
+            OutsideWorkspace
+        );
+        assert_eq!(
+            Error::from(io::Error::from_raw_os_error(libc::ELOOP)),
+            NotRegularFile
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn beneath_rejects_parent_and_link_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        std::os::unix::fs::symlink(".", dir.path().join("link")).unwrap();
+        assert_eq!(ws.directory(Path::new("..")).unwrap_err(), OutsideWorkspace);
+        assert_eq!(ws.directory(Path::new("link")).unwrap_err(), NotRegularFile);
+    }
+
+    #[test]
+    fn open_does_not_follow_a_moved_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("root");
+        fs::create_dir_all(inside.join("sub")).unwrap();
+        fs::write(inside.join("sub/file"), "original").unwrap();
+        let ws = Workspace::new(&inside).unwrap();
+        let target = ws.target("sub/file", true).unwrap();
+        fs::rename(inside.join("sub"), dir.path().join("moved")).unwrap();
+        assert_eq!(target.open(libc::O_RDONLY).unwrap_err(), NotFound);
+        assert_eq!(target.replace(b"new", 0o644, || Ok(())), Err(NotFound));
+        assert_eq!(
+            fs::read(dir.path().join("moved/file")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn substituted_temp_is_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let dest = dir.path().join("file");
+        fs::write(&dest, "original").unwrap();
+        let target = ws.target("file", true).unwrap();
+        let result = target.replace(b"new", 0o644, || {
+            let temp = dir
+                .path()
+                .read_dir()?
+                .flatten()
+                .find(|e| e.file_name().as_bytes().starts_with(b".gemcp-"))
+                .ok_or(NotFound)?
+                .path();
+            fs::remove_file(&temp)?;
+            fs::write(temp, "substitute")?;
+            Ok(())
+        });
+        assert_eq!(result, Err(Conflict));
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn directory_budget_limits_collection_before_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        for name in ["c", "b", "a"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut budget = 2;
+        let (entries, truncated) = Workspace::read_entries(&ws.dir, ".", &mut budget).unwrap();
+        assert!(truncated);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].path < entries[1].path);
     }
 }
