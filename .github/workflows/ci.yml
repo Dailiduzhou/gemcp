@@ -1,0 +1,36 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: |
+          for script in gemcpctl scripts/package.sh scripts/mcp-smoke.sh deploy/firewall.sh tests/scripts/ctl_test.sh; do
+            bash -n "$script"
+          done
+      - run: bash tests/scripts/ctl_test.sh
+
+  gateway-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker buildx build --platform linux/amd64 --target gateway -t gemcp-gateway:ci --load .
+      - run: docker run --rm --entrypoint gemcp gemcp-gateway:ci --version

@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset CDPATH
+
+die() {
+  echo "gemcpctl: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: gemcpctl COMMAND
+  check                  Check host, configuration and image sources
+  install                Initialize directories, images, firewall and services
+  upgrade [--no-backup]  Back up the workspace and deploy the release images
+  doctor                 Check running services, isolation and key permissions
+  info                   Show deployment details and the private endpoint
+  backup [DEST]          Save the workspace (default backups/workspace-UTC.tar.gz)
+  restore ARCHIVE        Restore a workspace and retain the previous directory
+  uninstall [--purge --yes]
+                         Stop services and remove firewall rules, keeping data
+                         unless both purge flags are given
+  --version              Show the release version
+  help, --help           Show this help
+Run privileged commands with sudo. Keep the output of info private.
+EOF
+}
+
+ROOT=${GEMCPCTL_ROOT-$(dirname "$0")}
+[[ -n $ROOT ]] || die "empty deployment root"
+ROOT=$(cd -P -- "$ROOT" && pwd -P) || die "invalid deployment root"
+DATA=$ROOT/data
+WORKSPACE=$DATA/workspace
+ENV_FILE=$ROOT/.env
+MANIFEST=$ROOT/manifest.env
+
+# Read plain KEY=value lines without executing shell expressions.
+value() {
+  [[ -f $1 && -r $1 ]] || return 0
+  sed -nE "s/^$2=//p" "$1" | tail -n 1 | tr -d '\r' | sed -E 's/^"(.*)"$/\1/'
+}
+
+read_config() {
+  version=$(value "$MANIFEST" GEMCP_VERSION)
+  gateway=$(value "$MANIFEST" GEMCP_IMAGE)
+  sandbox=$(value "$MANIFEST" GEMCP_SANDBOX_IMAGE)
+  gateway_ref=$(value "$MANIFEST" GEMCP_GATEWAY_REF)
+  sandbox_ref=$(value "$MANIFEST" GEMCP_SANDBOX_REF)
+  image_tar=$(value "$MANIFEST" GEMCP_IMAGE_TAR)
+  domain=$(value "$ENV_FILE" GEMCP_DOMAIN)
+  edge=$(value "$ENV_FILE" GEMCP_EDGE_NETWORK)
+  network=$(value "$ENV_FILE" GEMCP_SANDBOX_NETWORK)
+  network=${network:-gemcp_sandbox}
+}
+
+compose() {
+  docker compose --project-directory "$ROOT" -f "$ROOT/compose.yaml" --env-file "$ENV_FILE" "$@"
+}
+
+firewall() {
+  (cd "$ROOT" && ./firewall.sh "$@")
+}
+
+is_root() { [[ $(id -u) == 0 ]]; }
+
+hostname_valid() {
+  local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  [[ ${#1} -le 253 && $1 =~ ^$label(\.$label)*$ ]]
+}
+
+ipv4() {
+  local octet='(0|[1-9][0-9]{0,2})' a b c d
+  [[ $1 =~ ^$octet\.$octet\.$octet\.$octet$ ]] || return 1
+  IFS=. read -r a b c d <<< "$1"
+  (( a <= 255 && b <= 255 && c <= 255 && d <= 255 ))
+}
+
+subnet_valid() {
+  [[ -z $1 ]] || { [[ $1 =~ /([0-9]|[12][0-9]|3[0-2])$ ]] && ipv4 "${1%/*}"; }
+}
+
+targets_valid() {
+  local target port
+  local -a targets
+  [[ -n $1 && $1 != *, ]] || return 1
+  IFS=, read -r -a targets <<< "$1"
+  for target in "${targets[@]}"; do
+    [[ $target =~ :[0-9]{1,5}$ ]] || return 1
+    ipv4 "${target%:*}" || return 1
+    port=${target##*:}
+    (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+  done
+}
+
+image_valid() {
+  local registry='([a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?/)?'
+  local name='[a-z0-9]+([._-]+[a-z0-9]+)*'
+  local tag='(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?'
+  [[ $1 =~ ^$registry($name/)*$name$tag$ ]]
+}
+
+network_valid() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; }
+
+verify_images() {
+  # A valid checksum of unrelated files alone must not authorize an image load.
+  [[ -f $ROOT/SHA256SUMS ]] &&
+    awk -v image="$image_tar" '
+      length($1)==64 && $1 ~ /^[[:xdigit:]]+$/ && substr($0,65,2) ~ /^ [ *]$/ {
+        path=substr($0,67)
+        sub(/^\.\//,"",path)
+        if (path==image) found=1
+      }
+      END { exit !found }
+    ' "$ROOT/SHA256SUMS" &&
+    (cd "$ROOT" && sha256sum -c SHA256SUMS)
+}
+
+report() {
+  local label=$1
+  shift
+  if "$@" >/dev/null 2>&1; then
+    echo "ok: $label"
+  else
+    echo "FAIL: $label"
+    failures=$((failures + 1))
+  fi
+}
+
+check_config() {
+  local file
+  for file in .env manifest.env compose.yaml firewall.sh; do
+    report "$file" test -f "$ROOT/$file"
+  done
+  report GEMCP_DOMAIN hostname_valid "$domain"
+  report GEMCP_IMAGE image_valid "$(value "$ENV_FILE" GEMCP_IMAGE)"
+  report GEMCP_SANDBOX_IMAGE image_valid "$(value "$ENV_FILE" GEMCP_SANDBOX_IMAGE)"
+  report GEMCP_EDGE_NETWORK network_valid "$edge"
+  report GEMCP_SANDBOX_NETWORK network_valid "$network"
+  report GEMCP_HOST_PUBLIC_IP ipv4 "$(value "$ENV_FILE" GEMCP_HOST_PUBLIC_IP)"
+  report GEMCP_FORBIDDEN_TARGETS targets_valid "$(value "$ENV_FILE" GEMCP_FORBIDDEN_TARGETS)"
+  report GEMCP_SANDBOX_SUBNET subnet_valid "$(value "$ENV_FILE" GEMCP_SANDBOX_SUBNET)"
+  report "manifest GEMCP_VERSION" test -n "${version//[[:space:]]/}"
+  report "manifest GEMCP_IMAGE_PLATFORM" test "$(value "$MANIFEST" GEMCP_IMAGE_PLATFORM)" = linux/amd64
+  report "manifest GEMCP_IMAGE" image_valid "$gateway"
+  report "manifest GEMCP_SANDBOX_IMAGE" image_valid "$sandbox"
+}
+
+check() {
+  local failures=0 tool
+  report "root privileges (run with sudo)" is_root
+  report "Linux" test "$(uname -s)" = Linux
+  report "x86_64" test "$(uname -m)" = x86_64
+  for tool in docker iptables systemctl sha256sum tar install chown mktemp; do
+    report "$tool" command -v "$tool"
+  done
+  report "Docker daemon" docker info
+  report "Docker Compose" docker compose version
+  report "DOCKER-USER chain" iptables -nL DOCKER-USER
+  check_config
+  if [[ -f $ROOT/$image_tar ]]; then
+    report "offline SHA256SUMS" verify_images
+    verify_images >/dev/null 2>&1 || echo "hint: remove $ROOT/$image_tar to use the online bundle" >&2
+  else
+    report "online GEMCP_GATEWAY_REF" image_valid "$gateway_ref"
+    report "online GEMCP_SANDBOX_REF" image_valid "$sandbox_ref"
+  fi
+  report "edge network" docker network inspect "$edge"
+  (( failures == 0 ))
+}
+
+pull_image() {
+  docker pull "$1"
+  if [[ $1 != "$2" ]]; then
+    docker tag "$1" "$2"
+  fi
+}
+
+ensure_images() {
+  if [[ -f $ROOT/$image_tar ]]; then
+    echo "Loading offline images"
+    verify_images >/dev/null || die "offline image verification failed; if using the online bundle, remove $ROOT/$image_tar"
+    docker load -i "$ROOT/$image_tar"
+    docker image inspect "$gateway" >/dev/null
+    docker image inspect "$sandbox" >/dev/null
+  else
+    echo "Pulling online images"
+    image_valid "$gateway_ref" || die "missing or invalid gateway ref"
+    image_valid "$sandbox_ref" || die "missing or invalid sandbox ref"
+    pull_image "$gateway_ref" "$gateway"
+    pull_image "$sandbox_ref" "$sandbox"
+  fi
+}
+
+prepare_dirs() {
+  local dir mode
+  for dir in auth run workspace cache; do
+    [[ ! -L $DATA/$dir ]] || die "refusing symlink at data/$dir"
+    if [[ $1 == upgrade && -d $DATA/$dir ]]; then continue; fi
+    case "$dir" in
+      auth|run) mode=0700 ;;
+      *) mode=0755 ;;
+    esac
+    install -d -o 10001 -g 10001 -m "$mode" "$DATA/$dir"
+  done
+}
+
+deploy() {
+  local action=$1 env_gateway env_sandbox
+  check || die "preflight failed"
+  if [[ $action == upgrade && ${2:-} != --no-backup && -d $WORKSPACE ]]; then
+    backup
+  fi
+  prepare_dirs "$action"
+  ensure_images
+  env_gateway=$(value "$ENV_FILE" GEMCP_IMAGE)
+  env_sandbox=$(value "$ENV_FILE" GEMCP_SANDBOX_IMAGE)
+  if [[ $env_gateway != "$gateway" || $env_sandbox != "$sandbox" ]]; then
+    echo "Note: .env image tags differ from manifest.env; gemcpctl uses the manifest tags." >&2
+  fi
+  # Compose gives process variables precedence over tags in a retained .env.
+  export GEMCP_IMAGE="$gateway" GEMCP_SANDBOX_IMAGE="$sandbox"
+  if [[ $action == install ]] || ! docker network inspect "$network" >/dev/null 2>&1; then
+    compose create
+    firewall apply
+  fi
+  compose up -d
+  firewall check
+  if [[ $action == install ]]; then
+    firewall install-unit
+  fi
+  echo "Review Caddyfile.example and run sudo ./gemcpctl doctor."
+  echo "Show the private endpoint with ./gemcpctl info."
+}
+
+running() {
+  local ids
+  ids=$(compose ps --status running -q "$1") || return 2
+  [[ -n $ids ]]
+}
+
+probe() {
+  local result
+  result=$(compose exec -T worker gemcp probe-isolation) && [[ $result == isolated ]]
+}
+
+private_key() {
+  local key=$DATA/auth/test-key mode
+  [[ -f $key && ! -L $key ]] || return 1
+  mode=$(stat -c %a "$key") && [[ $mode =~ ^[0-7]{1,2}00$ ]]
+}
+
+doctor() {
+  local failures=0
+  check_config
+  report "gateway running" running gateway
+  report "worker running" running worker
+  report "gateway health" compose exec -T gateway gemcp healthcheck
+  report "worker isolation" probe
+  report "firewall" firewall check
+  report "private data/auth/test-key" private_key
+  echo "Doctor completed with $failures failed checks."
+  (( failures == 0 ))
+}
+
+info() {
+  local dir status
+  [[ -f $MANIFEST ]] || die "manifest.env not found"
+  command -v docker >/dev/null || die "docker is required"
+  printf 'Version: %s\nGateway: %s\nSandbox: %s\nDomain: %s\nRoot: %s\n' \
+    "$version" "$gateway" "$sandbox" "${domain:-unknown}" "$ROOT"
+  for dir in auth run workspace cache; do
+    status=missing
+    if [[ -d $DATA/$dir ]]; then status=present; fi
+    printf 'data/%s: %s\n' "$dir" "$status"
+  done
+  if [[ ! -f $ENV_FILE ]]; then
+    echo "Configure .env and run ./gemcpctl info after install."
+  elif running gateway; then
+    echo "Warning: the full endpoint URL is a credential. Keep it private."
+    compose exec -T gateway gemcp key show
+  else
+    [[ $? == 1 ]] || die "cannot query gateway status"
+    echo "Gateway is not running. Run ./gemcpctl info after install."
+  fi
+}
+
+timestamp() { date -u +%Y%m%dT%H%M%SZ; }
+
+# Backup and restore run in subshells so their exit traps also cover upgrades.
+pause_worker() {
+  if running worker; then
+    restart=1
+    compose stop worker
+  else
+    [[ $? == 1 ]] || die "cannot query worker status"
+  fi
+}
+
+resume_worker() {
+  if (( restart )); then
+    compose start worker || die "could not restart worker"
+    restart=0
+  fi
+}
+
+regular_entries() {
+  tar -tvzf "$1" | LC_ALL=C awk '
+    !/^[-d]/ {bad=1}
+    END {exit (bad || !NR)}
+  '
+}
+
+backup() (
+  umask 077
+  [[ -d $WORKSPACE && ! -L $WORKSPACE ]] || die "data/workspace must be a directory"
+  dest=${1:-$ROOT/backups/workspace-$(timestamp).tar.gz}
+  if [[ -z ${1:-} && ( -e $dest || -e $dest.sha256 ) ]]; then
+    dest=${dest%.tar.gz}-$$.tar.gz
+  fi
+  [[ $dest == /* ]] || dest=$PWD/$dest
+  [[ ! -e $dest && ! -L $dest && ! -e $dest.sha256 && ! -L $dest.sha256 ]] ||
+    die "backup destination already exists"
+  parent=$(dirname "$dest")
+  mkdir -p "$parent"
+  parent=$(cd -P "$parent" && pwd -P)
+  [[ $parent != "$WORKSPACE" && $parent != "$WORKSPACE/"* ]] ||
+    die "backup destination must be outside data/workspace"
+
+  restart=0
+  staging=$(mktemp -d "$parent/.backup.XXXXXX")
+  trap 'rm -rf -- "$staging"; resume_worker' EXIT
+  trap 'exit 1' HUP INT TERM
+  tmp=$staging/archive
+  pause_worker
+  tar -C "$DATA" -czf "$tmp" workspace
+  resume_worker
+  digest=$(sha256sum < "$tmp")
+  digest=${digest%% *}
+  printf '%s  %s\n' "$digest" "${dest##*/}" > "$tmp.sha256"
+  mv "$tmp" "$dest"
+  mv "$tmp.sha256" "$dest.sha256"
+  printf 'Backup: %s\nSHA256: %s\n' "$dest" "$digest"
+  if ! regular_entries "$dest"; then
+    echo "Warning: restore accepts only directories and regular files. Check this backup for links or special files." >&2
+  fi
+)
+
+validate_archive() {
+  local archive=$1 source=$2 expected digest
+  if [[ -e $source.sha256 || -L $source.sha256 ]]; then
+    [[ -f $source.sha256 ]] || die "invalid checksum file"
+    expected=$(awk 'NR==1 {print $1}' "$source.sha256")
+    digest=$(sha256sum < "$archive")
+    [[ $expected == "${digest%% *}" ]] || die "archive checksum mismatch"
+  fi
+  tar -tzf "$archive" | LC_ALL=C awk -F/ '
+    $1 != "workspace" || /\/\// {bad=1}
+    {for (i=1; i<=NF; i++) if ($i=="." || $i=="..") bad=1}
+    END {exit (bad || !NR)}
+  ' || die "unsafe or empty workspace archive"
+  regular_entries "$archive" || die "archive must contain only regular files and directories"
+}
+
+finish_restore() {
+  local status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  if (( status != 0 && swapping )); then
+    if [[ ! -d $tmp/workspace && -d $WORKSPACE ]]; then
+      mv "$WORKSPACE" "$tmp/workspace" || echo "gemcpctl: cannot move failed restore aside" >&2
+    fi
+    if [[ -d $previous && ! -e $WORKSPACE ]]; then
+      mv "$previous" "$WORKSPACE" || echo "gemcpctl: recover previous workspace from $previous" >&2
+    fi
+  fi
+  rm -rf -- "$tmp"
+  resume_worker
+  exit "$status"
+}
+
+restore() (
+  [[ -f $1 ]] || die "archive not found"
+  [[ ! -L $WORKSPACE && ( ! -e $WORKSPACE || -d $WORKSPACE ) ]] ||
+    die "invalid data/workspace directory"
+  mkdir -p "$DATA"
+  restart=0
+  swapping=0
+  tmp=$(mktemp -d "$DATA/.restore.XXXXXX")
+  trap finish_restore EXIT
+  trap 'exit 1' HUP INT TERM
+
+  # Use the same private copy for listing and extraction, even if the input changes.
+  cp -- "$1" "$tmp/archive.tar.gz"
+  validate_archive "$tmp/archive.tar.gz" "$1"
+  pause_worker
+  tar -xzf "$tmp/archive.tar.gz" -C "$tmp" --no-same-owner --no-same-permissions
+  [[ -d $tmp/workspace && ! -L $tmp/workspace ]] || die "archive has no workspace directory"
+  previous=$WORKSPACE.prev-$(timestamp)
+  if [[ -e $previous || -L $previous ]]; then previous=$previous-$$; fi
+  [[ ! -e $previous && ! -L $previous ]] || die "previous workspace path already exists"
+  swapping=1
+  if [[ -d $WORKSPACE ]]; then mv "$WORKSPACE" "$previous"; fi
+  mv "$tmp/workspace" "$WORKSPACE"
+  chown -R 10001:10001 "$WORKSPACE"
+  resume_worker
+  swapping=0
+  if [[ -d $previous ]]; then echo "Previous workspace: $previous"; fi
+  echo "Restored: $1"
+)
+
+uninstall() {
+  local purge=0 yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --purge) purge=1 ;;
+      --yes) yes=1 ;;
+      *) die "usage: gemcpctl uninstall [--purge --yes]" ;;
+    esac
+  done
+  if (( purge )); then
+    (( yes )) || die "--purge requires --yes"
+    [[ -n $ROOT && $ROOT != / && $DATA == "$ROOT/data" ]] || die "unsafe purge target"
+  fi
+  if network_valid "$network" && docker network inspect "$network" >/dev/null 2>&1; then
+    firewall remove || echo "gemcpctl: could not remove firewall rules" >&2
+  fi
+  firewall uninstall-unit || echo "gemcpctl: could not uninstall firewall unit" >&2
+  compose down
+  if (( purge )); then
+    rm -rf -- "$DATA"
+    echo "Removed data/."
+  else
+    echo "Kept data/."
+  fi
+  echo "Kept .env, manifest.env and backups/."
+}
+
+command_name=${1:-help}
+if (( $# )); then shift; fi
+case "$command_name" in
+  help|--help|-h) usage; exit 0 ;;
+  info|check) ;;
+  --version|install|upgrade|doctor|backup|restore|uninstall)
+    is_root || die "$command_name requires root (run with sudo)" ;;
+  *) die "unknown command (see gemcpctl help)" ;;
+esac
+
+[[ -n $ROOT && ! $ROOT -ef / && ! -L $DATA ]] || die "unsafe deployment root or data directory"
+read_config
+case "$command_name" in
+  --version) echo "gemcpctl ${version:-unknown}" ;;
+  check) check ;;
+  install)
+    (( $# == 0 )) || die "usage: gemcpctl install"
+    deploy install ;;
+  upgrade)
+    [[ $# == 0 || ( $# == 1 && $1 == --no-backup ) ]] || die "usage: gemcpctl upgrade [--no-backup]"
+    deploy upgrade "$@" ;;
+  doctor) doctor ;;
+  info) info ;;
+  backup)
+    (( $# <= 1 )) || die "usage: gemcpctl backup [DEST]"
+    backup "$@" ;;
+  restore)
+    (( $# == 1 )) || die "usage: gemcpctl restore ARCHIVE"
+    restore "$1" ;;
+  uninstall) uninstall "$@" ;;
+esac
