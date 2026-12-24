@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构](architecture.md) · [部署](deployment.md) · [安全](security.md) · [验收](acceptance.md)
 
-**自 0.2.0 起，网关和 Worker 已支持 `ping` 和下表的 10 个 M4 工具。** `tools/list` 返回 11 项。通过 `tools/call` 调用 `ping` 无需参数，文本结果为 `pong`，与 JSON-RPC 协议层的 `ping` 不同。
+**网关和 Worker 已支持 `ping` 和下表的 10 个工具。** `tools/list` 返回 11 项。通过 `tools/call` 调用 `ping` 无需参数，文本结果为 `pong`，与 JSON-RPC 协议层的 `ping` 不同。
 
 ## 正式工具清单
 

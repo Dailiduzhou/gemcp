@@ -2,7 +2,7 @@
 
 让 Gemini 网页版通过远程 MCP 在自己的 Linux 服务器上读写项目、编译和测试。模型推理留在 Gemini Web，服务器只运行 Rust 网关和隔离的 Docker 开发沙箱，不需要另配模型 API Key。
 
-**0.2.0 已实现 M4，2026-12-20 审查修复后已重新部署并通过公网 HTTPS 复测。** 网关通过 `tools/list` 公布 [11 个工具](docs/tools.md)。Gemini Web 已实测通过 URL 路径中的静态密钥调用 `ping`，项目已放弃 OAuth。
+网关通过 `tools/list` 公布 [11 个工具](docs/tools.md)。Gemini Web 通过 URL 路径中的静态密钥调用工具，项目已放弃 OAuth。
 
 - 连通性检查用 `ping`，返回 `pong`。
 - 浏览与修改工作区用 `workspace_snapshot`、`list_files`、`search_code`、`read_files`、`write_file` 和 `edit_file`。
@@ -19,14 +19,14 @@
 在开发机的仓库根目录构建两个镜像，默认目标为网关。Dockerfile 仅支持 `linux/amd64`，Apple Silicon 上请保留下列交叉编译参数，原生 ARM 构建会失败。
 
 ```bash
-docker buildx build --platform linux/amd64 -t gemcp-gateway:0.2.0 --load .
-docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:0.2.0 --load .
-docker save -o gemcp-images.tar gemcp-gateway:0.2.0 gemcp-sandbox:0.2.0
+docker buildx build --platform linux/amd64 -t gemcp-gateway:local --load .
+docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:local --load .
+docker save -o gemcp-images.tar gemcp-gateway:local gemcp-sandbox:local
 ```
 
-沙箱镜像自带 Bash、Git、rg、fd、curl、Python 3、Rust（含 clippy、rustfmt）、clang/LLVM/lld 14、libclang 和 uv；Rust 默认用 clang + lld 链接，cargo 与 uv 的缓存写入可重建的 `data/cache`。构建沙箱时可按需添加以下参数。
+沙箱镜像自带 Bash、Git、rg、fd、curl、Python 3、Rust（含 clippy、rustfmt）、clang/LLVM/lld、libclang 和 uv；Rust 默认用 clang + lld 链接，cargo 与 uv 的缓存写入可重建的 `data/cache`。构建沙箱时可按需添加以下参数。
 
-- `--build-arg GEMCP_FROM=gemcp-gateway:0.2.0` 复用构建器可见的同版本网关镜像中的二进制。
+- `--build-arg GEMCP_FROM=gemcp-gateway:local` 复用构建器可见的同标签网关镜像中的二进制。
 - `--build-arg 'CARGO_REGISTRY_MIRROR=sparse+https://<镜像源域名>/<索引路径>/'` 配置 Cargo 稀疏镜像源。首次启动时写入 `/cache/cargo/config.toml`，已有文件不会覆盖。
 - `--build-arg 'DEBIAN_MIRROR=http://<镜像源域名>/debian'` 临时替换构建用的 Debian 源。
 
@@ -84,18 +84,27 @@ GEMCP_DOMAIN=localhost cargo run --offline -- serve
 cargo run --offline -- key show
 ```
 
-## M5 安装器与发布包（尚未实现）
+## 使用 M5 安装器与发布包
 
-准备一台 Linux 服务器、Docker Engine 和 Compose v2，将已有备案域名的独立子域名指向服务器，复用 Caddy 提供 HTTPS。解压发布包后：
+在开发机仓库根目录运行 `scripts/package.sh`，脚本按 `Cargo.toml` 版本构建两个 `linux/amd64` 镜像并生成在线与离线发布包到 `dist/`。在线包按 `manifest.env` 中的 GHCR 引用拉取镜像；离线包附带 `images/gemcp-images.tar` 和 `SHA256SUMS`，安装时不访问镜像仓库。仅打包在线包用 `--no-build`，复用已有镜像 tar 用 `--image-tar FILE`。推送 `v*` tag 会触发 [发布工作流](.github/workflows/release.yml) 推送镜像并创建包含两个包的 GitHub Release。
+
+将发布包传到目标 Linux 服务器并解压到部署目录（保留已有的 `.env`、`data/` 和 `backups/`），编辑 `.env` 后运行：
 
 ```bash
-cp .env.example .env
-# 设置 GEMCP_DOMAIN=<公网域名>
+tar xzf gemcp-<版本>-linux-amd64-offline.tar.gz
+cp -n .env.example .env
+# 按上文配置 .env
 sudo ./gemcpctl check
 sudo ./gemcpctl install
+sudo ./gemcpctl doctor
+sudo ./gemcpctl info
 ```
 
-检查并应用生成的 Caddy 配置，再运行 `sudo ./gemcpctl doctor` 和 `sudo ./gemcpctl info`。认证沿用 URL 路径中的静态测试密钥，Gemini 端点为 `https://<公网域名>/mcp/<key>`；OAuth 接入已在 M1 实测后放弃。安装器不直接改动已有 Caddy 站点。
+`gemcpctl` 支持 `check`、`install`、`upgrade [--no-backup]`、`doctor`、`info`、`backup [DEST]`、`restore ARCHIVE` 和 `uninstall [--purge --yes]`。安装可重复执行，保留已有 `.env`、`manifest.env` 和 `data/auth` 密钥；升级默认先备份工作区；恢复前检查归档路径和文件类型并保留原工作区；默认卸载保留 `data/`、`.env` 和备份，只有同时给出 `--purge --yes` 才删除 `data/`。认证沿用 URL 路径中的静态密钥，Gemini 端点为 `https://<公网域名>/mcp/<key>`；项目已放弃 OAuth。安装器不直接改动已有 Caddy 站点，需按 [`Caddyfile.example`](deploy/Caddyfile.example) 手动合并配置。
+
+## 持续集成
+
+[CI 工作流](.github/workflows/ci.yml) 在 push 和 pull request 上运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、脚本语法与 `bash tests/scripts/ctl_test.sh`，并构建网关镜像校验二进制。[发布工作流](.github/workflows/release.yml) 在 `v*` tag 上重新验证后推送两个镜像到 GHCR 并发布在线、离线包。本地可运行 `bash tests/scripts/ctl_test.sh` 复现安装器与打包测试。CI 与 M5 代码使用 GPT-6.3-Astra 开发。
 
 ## 文档
 
@@ -103,7 +112,7 @@ sudo ./gemcpctl install
 | --- | --- |
 | 当前开发进度、验证结果、未完成事项 | [交接说明](docs/handoff.md) |
 | 各阶段验收结果与待测项 | [接入与验收](docs/acceptance.md) |
-| Rust 模块、容器关系、M1–M5 范围 | [架构与实施顺序](docs/architecture.md) |
+| Rust 模块、容器关系、M1–M5 范围与 CI | [架构与实施顺序](docs/architecture.md) |
 | Compose 部署、六步冒烟、升级与备份 | [部署与运维](docs/deployment.md) |
 | 认证、网络和文件隔离能保护什么 | [安全边界](docs/security.md) |
 | 11 个工具的参数、输出上限和任务续读 | [MCP 工具约定](docs/tools.md) |

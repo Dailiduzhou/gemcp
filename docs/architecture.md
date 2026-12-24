@@ -43,18 +43,29 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 | `src/worker/tool.rs` | 参数解析、统一错误码和结果封装 |
 | `src/protocol.rs` | 内部消息、帧编解码和协议错误 |
 | `src/key.rs`、`src/config.rs`、`src/error.rs` | 密钥管理、配置和错误处理 |
+| `gemcpctl` | M5 安装器：预检、安装/升级、诊断、备份恢复、保留数据卸载；读取 `manifest.env` 与 `SHA256SUMS` |
+| `scripts/package.sh` | 生成 `linux/amd64` 在线与离线发布包及校验文件 |
+| `.github/workflows/` | push/PR 的 CI 与 `v*` tag 触发的发布工作流 |
+| `tests/scripts/ctl_test.sh` | 用命令桩离线验证 `gemcpctl` 与打包流程 |
 
 ## 里程碑
 
 | 阶段 | 状态 | 依据与后续工作 |
 | --- | --- | --- |
-| M1 接入 | 已完成 | 2026-12-19 本地协议、公网 HTTPS 和 Gemini Web 实际调用均通过 |
-| M2 OAuth | 已放弃 | M1 证实 Gemini 可直接使用带密钥的 URL，单用户部署长期采用静态路径密钥作为唯一正式认证方式 |
-| M3 沙箱 | 已完成 | 真实 Docker 主机已验证网络、权限、运行期隔离、规则重载、容器重启、Docker 守护进程重启和整机重启（2026-12-20） |
-| M4 工具 | 已实现并验证 | 2026-12-19 自动测试、宿主机端到端、本地双容器及真实服务器公网 HTTPS 验证通过。2026-12-20 审查修复后重新部署，六步冒烟与 M4 公网复测通过 |
-| M5 发布 | 未开始 | [安装器和发布包](deployment.md)、CI、升级与恢复演练 |
+| M1 接入 | 已完成 | 静态路径密钥、MCP 协议和 `ping` 已实现，协议行为由自动测试覆盖 |
+| M2 OAuth | 已放弃 | Gemini 可直接使用带密钥的 URL，单用户部署采用静态路径密钥作为唯一正式认证方式 |
+| M3 沙箱 | 已实现 | 双容器、Unix Socket、出站隔离、非 root 与资源限制已实现；网络、权限和重启类验收项需在目标 Docker 主机按[验收清单](acceptance.md)验证 |
+| M4 工具 | 已实现 | 文件、命令、任务和网页抓取工具已实现，自动测试覆盖协议与主要边界 |
+| M5 发布 | 已实现 | `gemcpctl`、在线/离线发布包与 CI；安装、升级、备份恢复、卸载和打包由离线脚本测试覆盖 |
 
-各项证据见[接入与验收](acceptance.md)和[交接说明](handoff.md)。
+验收项见[接入与验收](acceptance.md)，开发状态与已知限制见[交接说明](handoff.md)。
+
+## M5 发布与 CI
+
+- `scripts/package.sh` 生成 `gemcp-<版本>-linux-amd64-online.tar.gz` 和 `-offline.tar.gz`，每个包附带 `.sha256` 校验文件。`manifest.env` 固定版本、本地镜像标签与 GHCR 引用；离线包额外包含 `images/gemcp-images.tar`，`gemcpctl` 在 `docker load` 前校验 `SHA256SUMS` 中的镜像条目。
+- `gemcpctl` 提供 `check`、`install`、`upgrade`、`doctor`、`info`、`backup`、`restore` 和 `uninstall`：安装重复执行保留 `.env`、`manifest.env` 和 `data/auth`；升级默认先停止 Worker 备份 `data/workspace`；恢复只接受 `workspace/` 下的目录和常规文件，失败时回滚并保留旧工作区；卸载默认保留 `data/`，仅 `--purge --yes` 删除。
+- CI 在 push 和 pull request 上运行格式、Clippy、Rust 测试、脚本验证与 `tests/scripts/ctl_test.sh`、网关镜像构建；`v*` tag 触发的发布工作流重新验证后推送两个镜像到 GHCR，并创建附带在线、离线包的 GitHub Release。
+- M5 与 CI 代码由 GPT-6.3-Astra 通过 `codex exec` 开发。
 
 ## 不在第一版做的事
 
@@ -64,4 +75,4 @@ Compose 启动两个容器，运行同一个 Rust 二进制。同一份 Dockerfi
 
 - Google Developer Mode 使用说明与 MCP 服务优化建议。
 - Rust MCP SDK（`rmcp`）与 Actix Web 适配库（`rmcp-actix-web`）。
-- 静态密钥接入仅参考外部项目的认证行为（提交 `279f665`），独立实现，未复制其 GPL 源码。Gemini 兼容性以[实际接入记录](acceptance.md)为准。
+- 静态密钥接入仅参考外部项目的认证行为（提交 `279f665`），独立实现，未复制其 GPL 源码。Gemini 接入按[部署与运维](deployment.md)中的端点与冒烟步骤验证。

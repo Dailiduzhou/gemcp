@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构](architecture.md) · [安全](security.md) · [工具](tools.md) · [验收](acceptance.md)
 
-当前使用 [Compose](../deploy/compose.yaml) 手动部署网关和 Worker，复用已有的 Caddy 容器。安装器和发布包见文末 M5 计划。
+当前既可使用 [Compose](../deploy/compose.yaml) 手动部署，也可使用 M5 发布包和 `gemcpctl` 安装，两者复用同一套部署文件与已有的 Caddy 容器。安装器和发布包见[第 6 节](#6-m5-安装器与发布包)。
 
 ## 1. 部署前检查
 
@@ -19,12 +19,12 @@
 在开发机仓库根目录构建两个目标。Dockerfile 在 `build`、`gateway` 和 `sandbox` 阶段均检查 `TARGETARCH`，原生 ARM 构建会报错。在 ARM 开发机上也要指定 `--platform linux/amd64`。唯一的沙箱镜像已包含 Bash、Git、rg、fd、curl、Python、uv、Rust 和 clang/LLVM/lld 等工具。
 
 ```bash
-docker buildx build --platform linux/amd64 --target gateway -t gemcp-gateway:0.2.0 --load .
-docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:0.2.0 --load .
-docker save -o gemcp-images.tar gemcp-gateway:0.2.0 gemcp-sandbox:0.2.0
+docker buildx build --platform linux/amd64 --target gateway -t gemcp-gateway:local --load .
+docker buildx build --platform linux/amd64 --target sandbox -t gemcp-sandbox:local --load .
+docker save -o gemcp-images.tar gemcp-gateway:local gemcp-sandbox:local
 ```
 
-沙箱构建可用 `GEMCP_FROM` 复用同版本网关二进制，用 `CARGO_REGISTRY_MIRROR` 指定稀疏索引。参数示例见[镜像构建说明](../README.md#构建和传输镜像)。
+沙箱构建可用 `GEMCP_FROM` 复用同版本网关二进制，用 `CARGO_REGISTRY_MIRROR` 指定稀疏索引。参数示例见[镜像构建说明](../README.md#构建和传输镜像)。也可在仓库根目录运行 `scripts/package.sh` 一次生成在线与离线发布包，见[第 6 节](#6-m5-安装器与发布包)。
 
 把镜像包和 `deploy/` 下的部署文件传到服务器，保留已有的 `.env` 和 `data/`。在镜像包所在目录执行：
 
@@ -68,7 +68,7 @@ sudo ./firewall.sh check
 sudo ./firewall.sh install-unit
 ```
 
-[防火墙脚本](../deploy/firewall.sh) 的 `check` 核对规则并在 Worker 内执行 `gemcp probe-isolation`。检查失败时先排查规则和探测目标，重建网络后重新应用并检查规则。`install-unit` 启用 `gemcp-firewall.service`，用于开机时在 Docker 启动后重建规则。2026-12-20 在真实主机验证了 Docker 守护进程重启和整机重启：规则在 Docker 启动后由 `gemcp-firewall.service` 应用，Worker 在规则生效前拒绝启动，规则恢复后自动恢复。
+[防火墙脚本](../deploy/firewall.sh) 的 `check` 核对规则并在 Worker 内执行 `gemcp probe-isolation`。检查失败时先排查规则和探测目标，重建网络后重新应用并检查规则。`install-unit` 启用 `gemcp-firewall.service`，用于开机时在 Docker 启动后重建规则；规则未就绪时 Worker 自检失败并拒绝启动，规则恢复后自动恢复。
 
 ## 4. 复用 Caddy 并接入 Gemini
 
@@ -93,7 +93,7 @@ unset endpoint
 
 - `docker compose exec gateway gemcp key rotate` 打印新端点，旧地址立即失效，需同步更新 Gemini 连接。
 - `docker compose exec gateway gemcp healthcheck` 只检查网关。用 `docker compose logs gateway worker` 排查错误，用公网冒烟验证 Worker 应答。
-- 升级前备份 `data/workspace`，单独保护 `data/auth`。同时更新两项镜像标签，执行 `docker compose up -d` 后复查隔离和公网端点。`data/cache` 可重建，`data/run` 只用于共享套接字。
+- 升级前备份 `data/workspace`，单独保护 `data/auth`。同时更新两项镜像标签，执行 `docker compose up -d` 后复查隔离和公网端点。`data/cache` 可重建，`data/run` 只用于共享套接字。使用发布包时改用 `sudo ./gemcpctl upgrade`，它会先备份工作区、按 `manifest.env` 使用新镜像并复查隔离。
 
 | 项目 | Gateway | Sandbox |
 | --- | ---: | ---: |
@@ -105,10 +105,67 @@ unset endpoint
 
 以上为 Compose 默认上限。实际可用 Swap 取决于宿主机。
 
-**Cargo 依赖拉取超时已通过镜像源解决。** 构建参数 `CARGO_REGISTRY_MIRROR` 写入镜像环境变量 `GEMCP_CARGO_MIRROR`。[入口脚本](../docker/sandbox-entrypoint.sh) 在配置缺失时生成 `/cache/cargo/config.toml`，不会覆盖缓存中已有的配置。本地沙箱已核对生成内容，真实服务器的 Worker 已通过 rsproxy 执行 `cargo add serde_json@1 && cargo fetch`。uv 0.14 可用，使用国内 PyPI 镜像更快。
+**Cargo 依赖拉取超时可通过镜像源解决。** 构建参数 `CARGO_REGISTRY_MIRROR` 写入镜像环境变量 `GEMCP_CARGO_MIRROR`。[入口脚本](../docker/sandbox-entrypoint.sh) 在配置缺失时生成 `/cache/cargo/config.toml`，不会覆盖缓存中已有的配置；需要时也可通过构建参数 `PIP_INDEX_URL` 指定 PyPI 镜像。
 
-## 6. M5 发布计划（未实现）
+## 6. M5 安装器与发布包
 
-- 在线包计划由 `gemcpctl` 按清单拉取同版本的网关和沙箱镜像。离线包计划附带镜像和校验清单，校验后用 `docker load` 导入，安装时不访问镜像仓库。
-- 计划提供 `check`、`install`、`doctor` 和 `info`，覆盖预检、幂等安装、隔离诊断和接入说明。管理员仍负责合并 Caddy 配置。
-- CI 和发布验收将覆盖升级、重建、工作区备份与恢复、保留数据卸载。恢复前停止 Worker，备份当前工作区并检查归档路径和文件类型。
+### 构建发布包
+
+在仓库根目录执行 `scripts/package.sh`。脚本按 `Cargo.toml` 版本构建两个 `linux/amd64` 镜像并输出到 `dist/`：
+
+```bash
+scripts/package.sh --registry ghcr.io/<小写用户或组织>
+```
+
+可用参数：`--version V` 覆盖版本（必须与 `Cargo.toml` 一致）；`--no-build` 只生成在线包；`--image-tar FILE` 复用已有镜像 tar 并生成在线、离线两个包；`--push` 在打包后把两个镜像推送到 `--registry` 指定的仓库（需先 `docker login`）；`--out DIR` 修改输出目录。
+
+生成的文件：
+
+- `dist/gemcp-<版本>-linux-amd64-online.tar.gz`：含 `gemcpctl`、`.env.example`、`compose.yaml`、`firewall.sh`、`Caddyfile.example`、`manifest.env` 和 `SHA256SUMS`。安装时按 `manifest.env` 中的 `GEMCP_GATEWAY_REF`、`GEMCP_SANDBOX_REF` 拉取镜像并打标签。
+- `dist/gemcp-<版本>-linux-amd64-offline.tar.gz`：额外包含 `images/gemcp-images.tar`，安装时先按 `SHA256SUMS` 校验镜像归档再 `docker load`，不访问镜像仓库。
+- 每个 tar 包旁的 `.sha256` 校验文件。
+
+发布包内 `manifest.env` 记录版本、本地镜像标签、GHCR 引用、镜像 tar 路径和 `linux/amd64` 平台。包内文件可直接用 `sha256sum -c SHA256SUMS` 校验；`gemcpctl` 加载离线镜像前还会确认 `SHA256SUMS` 明确包含镜像 tar 条目。
+
+### 在目标服务器安装
+
+将发布包传到服务器并解压到部署目录（解压出的文件位于当前目录；保留已有的 `.env`、`data/` 与 `backups/`），然后编辑 `.env`：
+
+```bash
+tar xzf gemcp-<版本>-linux-amd64-offline.tar.gz
+cp -n .env.example .env
+# 按第 3 节编辑 .env
+sudo ./gemcpctl check
+sudo ./gemcpctl install
+```
+
+`check` 只读检查 root、Linux x86_64、Docker/Compose、`DOCKER-USER` 链、`.env` 与 `manifest.env` 字段、镜像来源（离线校验 `SHA256SUMS`，在线检查引用）、Caddy 所在边缘网络和必需工具；存在失败时逐项输出 `FAIL:` 并以非零退出。
+
+`install` 先运行 `check`，然后创建 UID 10001 拥有的 `data/auth`、`data/run`（`0700`）和 `data/workspace`、`data/cache`（`0755`），按离线或在线方式取得镜像，依次执行 `docker compose create`、`firewall.sh apply`、`docker compose up -d`、`firewall.sh check` 和 `firewall.sh install-unit`。重复执行安装是幂等的，不覆盖已有 `.env`、`manifest.env` 和 `data/auth` 中的密钥。
+
+安装后按第 4 节手动合并 [Caddy 配置](../deploy/Caddyfile.example) 并重载，再运行：
+
+```bash
+sudo ./gemcpctl doctor
+sudo ./gemcpctl info
+```
+
+`doctor` 检查配置、两个容器是否运行、网关 `healthcheck`、Worker 隔离探测、防火墙规则和 `data/auth/test-key` 权限；`info` 打印版本、镜像、目录状态和端点 URL，并提示完整 URL 是凭据。
+
+### 升级、备份、恢复与卸载
+
+| 命令 | 行为 |
+| --- | --- |
+| `sudo ./gemcpctl upgrade [--no-backup]` | 默认先停止 Worker 备份 `data/workspace`，再按新 `manifest.env` 加载/拉取镜像、`docker compose up -d` 并复查隔离。保留 `.env`、`data/auth` 密钥和数据；若 `.env` 中镜像标签与 manifest 不同会提示，`gemcpctl` 始终使用 manifest 标签。 |
+| `sudo ./gemcpctl backup [DEST]` | 默认写出 `backups/workspace-<UTC>.tar.gz` 及 `.sha256`。只归档 `data/workspace`，不包含 `data/auth`、`data/cache` 或 `data/run`；归档前后自动暂停和恢复 Worker。归档含链接或特殊文件时会提示，该归档不能直接用 `restore` 恢复。 |
+| `sudo ./gemcpctl restore ARCHIVE` | 先校验可选 `.sha256` 和归档条目：必须是 `workspace/` 下的相对路径，只允许目录和常规文件，拒绝 `..`、绝对路径、符号链接、硬链接和设备。检查通过后停止 Worker、解包到临时目录、把旧目录改名为 `data/workspace.prev-<UTC>` 再替换并 `chown -R 10001:10001`；失败时回滚并恢复 Worker。 |
+| `sudo ./gemcpctl uninstall` | 移除防火墙规则与 systemd 单元并执行 `docker compose down`；默认保留 `data/`、`.env`、`manifest.env` 与 `backups/`。 |
+| `sudo ./gemcpctl uninstall --purge --yes` | 在上一项基础上删除 `data/`；缺少 `--yes` 时拒绝执行且不删除任何数据。 |
+
+升级时把新发布包解压到原部署目录即可覆盖 `gemcpctl`、部署文件、`manifest.env`、`SHA256SUMS` 和 `images/`，不会删除 `.env`、`data/` 或 `backups/`；随后运行 `sudo ./gemcpctl upgrade`。从离线包切换到在线包时，先删除旧的 `images/gemcp-images.tar`，否则残留的离线镜像会因不在新 `SHA256SUMS` 中而校验失败（`check` 会提示移除该文件）。`data/cache` 可重建，`data/auth` 应单独保护并随发布备份。管理员仍负责 Caddy 站点合并与重载。
+
+### CI 与本地复现
+
+[CI 工作流](../.github/workflows/ci.yml) 在 push 和 pull request 上运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、脚本语法检查、`bash tests/scripts/ctl_test.sh` 及网关镜像构建。[发布工作流](../.github/workflows/release.yml) 在 `v*` tag 上重新执行格式、Clippy 和测试，通过后构建并推送两个镜像到 GHCR，生成并校验在线/离线包，再创建 GitHub Release。
+
+本地可用 `bash tests/scripts/ctl_test.sh` 离线验证 `gemcpctl` 和 `scripts/package.sh`（使用命令桩，不调用真实 Docker）。M5 与 CI 代码使用 GPT-6.3-Astra 开发。

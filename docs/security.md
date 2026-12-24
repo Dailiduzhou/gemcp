@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构](architecture.md) · [部署](deployment.md) · [工具](tools.md) · [验收](acceptance.md)
 
-本文适用于单用户、单工作区的个人部署。0.2.0 已开放 [11 个工具](tools.md)。实际验证范围见[验收记录](acceptance.md)。
+本文适用于单用户、单工作区的个人部署。当前版本已开放 [11 个工具](tools.md)。验收项见[接入与验收](acceptance.md)。
 
 ## 保护目标与剩余风险
 
@@ -18,7 +18,7 @@
 
 ## 认证：静态路径密钥
 
-M1 已验证 Gemini Web 可以直接调用 `POST /mcp/<key>`。评估后已放弃 M2 OAuth，个人单用户部署接受持有完整 URL 即可调用工具的风险。静态路径密钥是唯一正式认证方式，没有备用认证路径。
+Gemini Web 可以通过 `POST /mcp/<key>` 调用工具。评估后已放弃 M2 OAuth，个人单用户部署接受持有完整 URL 即可调用工具的风险。静态路径密钥是唯一正式认证方式，没有备用认证路径。
 
 网关首次启动生成 256 位随机密钥，编码为无填充的 URL-safe Base64。Compose 下仅网关挂载 `data/auth`（`0700`），密钥文件 `test-key` 权限为 `0600`。网关先检查格式，再用恒定时间比较密钥。`gemcp key rotate` 原子替换密钥，旧 URL 立即失效，无需重启。
 
@@ -57,6 +57,8 @@ Worker 串行执行文件工具的写操作。`create` 排他创建，`append` �
 `exec_command` 以工作区内的目录启动 Bash，默认最多并发 2 个任务，每个任务独立成组，日志只保留最后 8 MiB。每个任务创建时预留 8 MiB，总预算 64 MiB。Worker 关闭时取消全部任务。取消或超时时先向进程组发 `SIGTERM`，等待 0.5 秒后发 `SIGKILL`。Shell 正常退出后也清理组内剩余进程。主动脱离进程组的进程可能逃过清理。
 
 **Shell 可读写容器用户有权限访问的所有路径。** 工作区路径检查仅约束文件工具，不能防止命令删除或上传整个工作区。备份恢复也要检查路径和链接。
+
+`gemcpctl backup` 先停止 Worker 再打包 `data/workspace`，不包含 `data/auth`、`data/cache` 和 `data/run`；备份文件可能含工作区敏感内容，应妥善保管，并单独保护 `data/auth`。`gemcpctl restore` 校验归档（含可选 `.sha256`），拒绝绝对路径、`..`、不在 `workspace/` 下的条目以及符号链接、硬链接和设备等特殊文件，失败时回滚到原工作区。归档内容本身仍可能包含超出工具限制的数据，恢复后需自行检查。离线发布包的镜像 tar 会在 `docker load` 前按 `SHA256SUMS` 校验。默认 `gemcpctl uninstall` 保留持久数据和 `.env`；只有显式 `uninstall --purge --yes` 才删除 `data/`。
 
 ## 网页抓取与 SSRF 防护
 
