@@ -2,7 +2,7 @@ use super::{
     tool::{Error::*, Result, parse, success},
     workspace::Workspace,
 };
-use crate::config::Config;
+use crate::config::JobLimits;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -136,12 +136,8 @@ enum Stop {
 }
 
 impl JobManager {
-    pub(super) fn new(cfg: &Config) -> Arc<Self> {
-        Self::with_limits(
-            cfg.max_jobs,
-            cfg.command_wait_secs,
-            cfg.command_timeout_secs,
-        )
+    pub(super) fn new(limits: &JobLimits) -> Arc<Self> {
+        Self::with_limits(limits.max_jobs, limits.wait_secs, limits.timeout_secs)
     }
 
     fn with_limits(max_jobs: usize, wait_secs: u64, timeout_secs: u64) -> Arc<Self> {

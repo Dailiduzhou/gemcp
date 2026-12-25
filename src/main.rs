@@ -1,4 +1,4 @@
-mod config;
+pub mod config;
 mod error;
 pub mod gateway;
 mod key;
@@ -6,7 +6,7 @@ pub mod protocol;
 pub mod worker;
 
 use clap::{Parser, Subcommand};
-use config::Config;
+use config::{KeyConfig, Loaded, ProbeConfig, ServeConfig, WorkerConfig};
 use error::GatewayError;
 use key::KeyStore;
 use std::{net::SocketAddr, process::ExitCode};
@@ -47,15 +47,22 @@ enum KeyAction {
 
 async fn dispatch(command: Command) -> Result<(), GatewayError> {
     match command {
-        Command::Serve => gateway::run(Config::load()?).await,
+        Command::Serve => {
+            let Loaded { config, logging } = ServeConfig::load()?;
+            gateway::init_logging(logging);
+            gateway::run(config).await
+        }
         Command::Worker => {
-            let cfg = Config::for_worker()?;
-            gateway::init_logging(&cfg)?;
+            let Loaded {
+                config: cfg,
+                logging,
+            } = WorkerConfig::load()?;
+            gateway::init_logging(logging);
             Ok(worker::run(cfg).await?)
         }
         Command::ProbeIsolation => {
-            let cfg = Config::for_probe()?;
-            let report = worker::isolation::check(&cfg.forbidden_targets).await;
+            let cfg = ProbeConfig::load()?;
+            let report = worker::isolation::check(cfg.forbidden_targets.as_slice()).await;
             if report.is_isolated() {
                 println!("isolated");
                 Ok(())
@@ -65,8 +72,11 @@ async fn dispatch(command: Command) -> Result<(), GatewayError> {
             }
         }
         Command::Key(action) => {
-            let cfg = Config::for_key()?;
-            gateway::init_logging(&cfg)?;
+            let Loaded {
+                config: cfg,
+                logging,
+            } = KeyConfig::load()?;
+            gateway::init_logging(logging);
             let key = match action {
                 KeyAction::Show => KeyStore::show(&cfg.key_dir)?,
                 KeyAction::Rotate => KeyStore::rotate(&cfg.key_dir)?,

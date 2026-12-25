@@ -11,7 +11,7 @@ pub mod protocol;
 #[path = "../src/worker/mod.rs"]
 pub mod worker;
 
-use config::Config;
+use config::{ForbiddenTargets, JobLimits, WorkerConfig};
 use gateway::{
     tools::GemcpService,
     worker::{WorkerClient, WorkerError as ClientError},
@@ -42,25 +42,18 @@ use worker::{WorkerError, isolation::IsolationReport};
 
 const LIMIT: Duration = Duration::from_secs(4);
 
-fn settings(path: &Path, target: SocketAddr) -> Config {
-    Config {
-        domain: String::new(),
-        bind: [127, 0, 0, 1].into(),
-        port: 8765,
-        workers: None,
-        log_level: "info".into(),
-        key_dir: Default::default(),
-        rate_limit_per_minute: 120,
-        max_body_bytes: 65536,
+fn settings(path: &Path, target: SocketAddr) -> WorkerConfig {
+    WorkerConfig {
         max_output_bytes: 32768,
-        max_jobs: 1,
-        command_wait_secs: 1,
-        command_timeout_secs: 10,
+        jobs: JobLimits {
+            max_jobs: 1,
+            wait_secs: 1,
+            timeout_secs: 10,
+        },
         workspace_dir: path.parent().unwrap().into(),
         cache_dir: path.parent().unwrap().join("cache"),
-        worker_socket: Some(path.into()),
-        worker_timeout_secs: 3,
-        forbidden_targets: vec![target],
+        worker_socket: path.into(),
+        forbidden_targets: ForbiddenTargets::try_new(vec![target]).unwrap(),
         isolation_check_secs: 5,
     }
 }
@@ -157,8 +150,8 @@ impl Local {
     fn with_limits(max_jobs: usize, wait_secs: u64, client_timeout: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = settings(&dir.path().join("w"), address(&None));
-        cfg.max_jobs = max_jobs;
-        cfg.command_wait_secs = wait_secs;
+        cfg.jobs.max_jobs = max_jobs;
+        cfg.jobs.wait_secs = wait_secs;
         let state = worker::WorkerState::new(&cfg);
         let (tx, rx) = mpsc::unbounded_channel();
         let rx = tokio::sync::Mutex::new(rx);

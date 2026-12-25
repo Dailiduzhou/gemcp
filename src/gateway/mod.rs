@@ -18,7 +18,7 @@ use tracing::info;
 use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, fmt, prelude::*};
 
 use crate::{
-    config::Config,
+    config::ServeConfig,
     error::{ConfigError, GatewayError},
     key::KeyStore,
 };
@@ -43,7 +43,7 @@ async fn request_timeout(
 }
 
 pub fn build_app(
-    cfg: &Config,
+    cfg: &ServeConfig,
     key_store: Arc<KeyStore>,
 ) -> App<
     impl ServiceFactory<
@@ -67,7 +67,7 @@ pub struct AppFactory {
 }
 
 impl AppFactory {
-    pub fn new(cfg: &Config, key_store: Arc<KeyStore>) -> Self {
+    pub fn new(cfg: &ServeConfig, key_store: Arc<KeyStore>) -> Self {
         let worker = cfg.worker_socket.as_ref().map(|path| {
             Arc::new(WorkerClient::new(
                 path.clone(),
@@ -78,7 +78,7 @@ impl AppFactory {
     }
 
     pub(crate) fn with_worker(
-        cfg: &Config,
+        cfg: &ServeConfig,
         key_store: Arc<KeyStore>,
         worker: Option<Arc<WorkerClient>>,
     ) -> Self {
@@ -94,7 +94,7 @@ impl AppFactory {
             .stateful_mode(false)
             .json_response(true)
             .max_request_body_bytes(limit)
-            .allowed_hosts(vec![cfg.domain.clone()])
+            .allowed_hosts(vec![cfg.domain.as_str().to_owned()])
             .build();
 
         Self {
@@ -145,9 +145,8 @@ impl AppFactory {
     }
 }
 
-pub fn init_logging(cfg: &Config) -> Result<(), ConfigError> {
-    log_subscriber(&cfg.log_level, io::stderr)?.init();
-    Ok(())
+pub fn init_logging(filter: EnvFilter) {
+    subscriber(filter, io::stderr).init();
 }
 
 pub fn log_subscriber<W: for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static>(
@@ -158,18 +157,25 @@ pub fn log_subscriber<W: for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static>(
         variable: "GEMCP_LOG_LEVEL",
         expected: "a valid EnvFilter directive",
     })?;
+    Ok(subscriber(filter, writer))
+}
+
+fn subscriber<W: for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static>(
+    filter: EnvFilter,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync {
     // Dependency diagnostics can include raw headers, URIs and RPC bodies.
     let project_only = filter_fn(|metadata| {
         metadata
             .target()
             .starts_with(concat!(env!("CARGO_CRATE_NAME"), "::"))
     });
-    Ok(tracing_subscriber::registry().with(filter).with(
+    tracing_subscriber::registry().with(filter).with(
         fmt::layer()
             .with_ansi(false)
             .with_writer(writer)
             .with_filter(project_only),
-    ))
+    )
 }
 
 pub(crate) async fn shutdown_signal() -> io::Result<()> {
@@ -186,13 +192,12 @@ pub(crate) async fn shutdown_signal() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-pub async fn run(cfg: Config) -> Result<(), GatewayError> {
-    init_logging(&cfg)?;
+pub async fn run(cfg: ServeConfig) -> Result<(), GatewayError> {
     let keys = Arc::new(KeyStore::ensure(&cfg.key_dir)?);
     let factory = AppFactory::new(&cfg, keys);
     let mut server = HttpServer::new(move || factory.build()).disable_signals();
     if let Some(workers) = cfg.workers {
-        server = server.workers(workers);
+        server = server.workers(workers.get());
     }
     let mut server = server.bind((cfg.bind, cfg.port))?.run();
     info!(

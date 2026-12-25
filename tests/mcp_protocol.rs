@@ -16,7 +16,7 @@ use actix_web::{
     http::{Method, StatusCode},
     test::{self, TestRequest},
 };
-use config::Config;
+use config::{ForbiddenTargets, JobLimits, ServeConfig, WorkerConfig};
 use gateway::{AppFactory, worker::WorkerClient};
 use gateway::{build_app, tools::GemcpService};
 use key::KeyStore;
@@ -33,26 +33,34 @@ use tokio::net::UnixStream;
 
 const MAX_BODY: usize = 1024;
 
-fn gateway_config(dir: &Path, limit: u32) -> Config {
-    Config {
-        domain: "localhost".into(),
+fn gateway_config(dir: &Path, limit: u32) -> ServeConfig {
+    ServeConfig {
+        domain: "localhost".parse().unwrap(),
         bind: [127, 0, 0, 1].into(),
         port: 8765,
         workers: None,
-        log_level: "info".into(),
         key_dir: dir.into(),
         rate_limit_per_minute: limit,
         worker_socket: None,
         worker_timeout_secs: 30,
-        forbidden_targets: Vec::new(),
-        isolation_check_secs: 30,
         max_body_bytes: MAX_BODY,
         max_output_bytes: 32768,
-        max_jobs: 2,
-        command_wait_secs: 1,
-        command_timeout_secs: 10,
+    }
+}
+
+fn worker_config(dir: &Path) -> WorkerConfig {
+    WorkerConfig {
+        worker_socket: dir.join("w"),
         workspace_dir: dir.into(),
         cache_dir: dir.join("cache"),
+        max_output_bytes: 32768,
+        jobs: JobLimits {
+            max_jobs: 2,
+            wait_secs: 1,
+            timeout_secs: 10,
+        },
+        forbidden_targets: ForbiddenTargets::try_new(vec![([127, 0, 0, 1], 1).into()]).unwrap(),
+        isolation_check_secs: 30,
     }
 }
 
@@ -331,7 +339,7 @@ async fn workspace_tools_round_trip_over_mcp_and_unix_frames() {
     cfg.max_output_bytes = 1024;
     let keys = Arc::new(KeyStore::ensure(auth.path()).unwrap());
     let endpoint = format!("/mcp/{}", KeyStore::show(auth.path()).unwrap());
-    let state = worker::WorkerState::new(&gateway_config(workspace.path(), 120));
+    let state = worker::WorkerState::new(&worker_config(workspace.path()));
     let mut client = WorkerClient::new("unused".into(), Duration::from_secs(5));
     client.connector = Some(Box::new(move || {
         let (client, stream) = UnixStream::pair()?;
@@ -758,9 +766,7 @@ async fn ping_uses_the_worker_and_fails_when_it_stops() {
     let keys = Arc::new(KeyStore::ensure(dir.path()).unwrap());
     let path = format!("/mcp/{}", KeyStore::show(dir.path()).unwrap());
 
-    let mut sandbox = gateway_config(socket_dir.path(), 120);
-    sandbox.worker_socket = Some(socket.clone());
-    sandbox.forbidden_targets = vec![([127, 0, 0, 1], 1).into()];
+    let sandbox = worker_config(socket_dir.path());
     let running = worker::WorkerState::new(&sandbox);
     let task = tokio::spawn(worker::run(sandbox));
     tokio::time::timeout(Duration::from_secs(3), async {

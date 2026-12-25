@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 
 pub use crate::error::WorkerError;
 use crate::{
-    config::Config,
+    config::WorkerConfig,
     gateway::shutdown_signal,
     protocol::{
         self, ErrorCode, MAX_CONNECTIONS, MAX_FRAME_BYTES, ProtocolError, Request, Response,
@@ -52,7 +52,7 @@ pub(crate) struct WorkerState {
 }
 
 impl WorkerState {
-    pub(crate) fn new(cfg: &Config) -> Arc<Self> {
+    pub(crate) fn new(cfg: &WorkerConfig) -> Arc<Self> {
         Arc::new(Self {
             isolated: AtomicBool::new(true),
             workspace_dir: cfg.workspace_dir.clone(),
@@ -61,7 +61,7 @@ impl WorkerState {
             max_output_bytes: cfg.max_output_bytes,
             writes: Arc::default(),
             file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            jobs: jobs::JobManager::new(cfg),
+            jobs: jobs::JobManager::new(&cfg.jobs),
             #[cfg(test)]
             web_fixture: None,
         })
@@ -168,14 +168,11 @@ fn bind(path: &Path) -> Result<(UnixListener, BoundSocket<'_>), WorkerError> {
     Ok((listener, socket))
 }
 
-pub async fn run(cfg: Config) -> Result<(), WorkerError> {
-    let path = cfg.worker_socket.as_deref().ok_or(WorkerError::NotSocket)?;
-    if cfg.forbidden_targets.is_empty() {
-        return Err(WorkerError::Isolation);
-    }
+pub async fn run(cfg: WorkerConfig) -> Result<(), WorkerError> {
+    let path = &cfg.worker_socket;
     let (listener, socket) = bind(path)?;
     let state = WorkerState::new(&cfg);
-    let targets = Arc::new(cfg.forbidden_targets);
+    let targets = Arc::new(cfg.forbidden_targets.into_vec());
     serve(
         state,
         || async { listener.accept().await.map(|(stream, _)| stream) },

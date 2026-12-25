@@ -23,7 +23,7 @@ use actix_web::{
     rt,
     test::{self, TestRequest},
 };
-use config::Config;
+use config::ServeConfig;
 use gateway::{AppFactory, health::healthcheck};
 use key::KeyStore;
 
@@ -34,25 +34,17 @@ struct Server {
 }
 
 fn factory(dir: &Path, limit: u32) -> AppFactory {
-    let cfg = Config {
-        domain: "localhost".into(),
+    let cfg = ServeConfig {
+        domain: "localhost".parse().unwrap(),
         bind: [127, 0, 0, 1].into(),
         port: 8765,
-        workers: Some(2),
-        log_level: "info".into(),
+        workers: std::num::NonZeroUsize::new(2),
         key_dir: dir.into(),
         rate_limit_per_minute: limit,
         worker_socket: None,
         worker_timeout_secs: 30,
-        forbidden_targets: Vec::new(),
-        isolation_check_secs: 30,
         max_body_bytes: 65536,
         max_output_bytes: 32768,
-        max_jobs: 2,
-        command_wait_secs: 5,
-        command_timeout_secs: 600,
-        workspace_dir: dir.into(),
-        cache_dir: dir.join("cache"),
     };
     AppFactory::new(&cfg, Arc::new(KeyStore::ensure(dir).unwrap()))
 }
