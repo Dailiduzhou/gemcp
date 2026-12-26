@@ -142,3 +142,70 @@ fn default_serve_and_usage_exit_codes() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_does_not_change_target_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    fs::write(&target, "a".repeat(43)).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&target, dir.path().join("test-key")).unwrap();
+    assert!(matches!(
+        KeyStore::ensure(dir.path()),
+        Err(KeyError::Invalid)
+    ));
+    assert_eq!(
+        fs::metadata(target).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_without_writer_is_rejected() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = CString::new(dir.path().join("test-key").as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a live, NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(matches!(
+        KeyStore::ensure(dir.path()),
+        Err(KeyError::Invalid)
+    ));
+}
+
+#[test]
+fn oversized_whitespace_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = KeyStore::rotate(dir.path()).unwrap();
+    fs::write(dir.path().join("test-key"), format!("{key:1025}")).unwrap();
+    assert!(matches!(KeyStore::show(dir.path()), Err(KeyError::Invalid)));
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_repairs_permission_drift() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let key = KeyStore::rotate(dir.path()).unwrap();
+    let store = KeyStore::ensure(dir.path()).unwrap();
+    let path = dir.path().join("test-key");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.verify(key.as_bytes()));
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+}
+
+#[test]
+fn rotation_ignores_stale_tempfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join("test-key.tmp");
+    fs::write(&stale, "keep").unwrap();
+    let key = KeyStore::rotate(dir.path()).unwrap();
+    assert!(KeyStore::show(dir.path()).unwrap() == key);
+    assert_eq!(fs::read_to_string(stale).unwrap(), "keep");
+}

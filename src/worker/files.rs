@@ -2,12 +2,12 @@ use super::{
     WorkerState,
     tool::{
         Error::{self, *},
-        Result, parse, success,
+        Result, output_budget, parse, success,
     },
     workspace::{Target, Workspace, excluded, git_directory, git_file, relative},
 };
 use crate::protocol::truncate_text;
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,12 +24,10 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
 
 pub(super) async fn execute(state: Arc<WorkerState>, op: String, mut args: Value) -> Value {
-    let limit = args
-        .as_object_mut()
-        .and_then(|a| a.remove("max_output_bytes"))
-        .and_then(|v| v.as_u64())
-        .map(|n| n.clamp(1024, 1048576) as usize)
-        .unwrap_or(state.max_output_bytes);
+    let limit = match output_budget(&mut args, state.max_output_bytes) {
+        Ok(limit) => limit,
+        Err(error) => return error.response(),
+    };
     if op == "workspace_snapshot" {
         return snapshot(state, args, limit)
             .await
@@ -86,16 +84,36 @@ struct List {
     limit: Option<usize>,
 }
 
+fn compile_glob(pattern: &str) -> Result<GlobSet> {
+    let glob = Glob::new(pattern).map_err(|_| InvalidArguments)?;
+    GlobSetBuilder::new()
+        .add(glob)
+        .build()
+        .map_err(|_| InvalidArguments)
+}
+
+#[test]
+fn glob_compilation_is_fallible() {
+    assert!(compile_glob("*.rs").unwrap().is_match("lib.rs"));
+    assert!(
+        compile_glob("src/**/*.rs")
+            .unwrap()
+            .is_match("src/sub/lib.rs")
+    );
+    assert_eq!(compile_glob("[").unwrap_err(), InvalidArguments);
+    // Force the regex strategy and exceed globset's NFA size limit.
+    assert_eq!(
+        compile_glob(&"?".repeat(400_000)).unwrap_err(),
+        InvalidArguments
+    );
+}
+
 fn list(ws: &Workspace, args: List, budget: usize) -> Result<Value> {
     let limit = args.limit.unwrap_or(200);
     if !(1..=1000).contains(&limit) {
         return Err(InvalidArguments);
     }
-    let glob = args
-        .glob
-        .map(|s| Glob::new(&s).map(|g| g.compile_matcher()))
-        .transpose()
-        .map_err(|_| InvalidArguments)?;
+    let glob = args.glob.as_deref().map(compile_glob).transpose()?;
     let path = relative(&args.path)?;
     if !ws.traversal(&path)? {
         return Err(InvalidArguments);
@@ -137,12 +155,12 @@ fn binary(bytes: &[u8]) -> bool {
 
 fn read_capped(target: &Target, max: usize) -> Result<Vec<u8>> {
     let file = target.open(libc::O_RDONLY)?;
-    let len = file.metadata()?.len();
-    if len > max as u64 {
+    let len = usize::try_from(file.metadata()?.len()).map_err(|_| TooLarge)?;
+    if len > max {
         return Err(TooLarge);
     }
     // Recheck the bound while reading in case the file grows after stat.
-    let mut data = Vec::with_capacity(len as usize);
+    let mut data = Vec::with_capacity(len);
     file.take(max as u64 + 1).read_to_end(&mut data)?;
     if data.len() > max {
         return Err(TooLarge);
@@ -289,8 +307,32 @@ fn hash(bytes: &[u8]) -> String {
     hex_digest(&Sha256::digest(bytes))
 }
 
+fn hash_exact(reader: impl Read, expected_len: u64) -> Result<String> {
+    let mut input = reader.take(expected_len);
+    let mut sha = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    while input.limit() > 0 {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Err(Conflict);
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex_digest(&sha.finalize()))
+}
+
+#[test]
+fn append_hash_stops_at_snapshot_and_rejects_short_reads() {
+    assert_eq!(
+        hash_exact(io::repeat(42), 65537).unwrap(),
+        hash(&vec![42; 65537])
+    );
+    assert_eq!(hash_exact(&b"abc"[..], 4), Err(Conflict));
+}
+
 fn hex_digest(bytes: &[u8]) -> String {
     let mut digest = String::from("sha256:");
+    // Formatting an integer into a String cannot return fmt::Error.
     for byte in bytes {
         write!(digest, "{byte:02x}").unwrap();
     }
@@ -463,17 +505,14 @@ fn write_file(ws: &Workspace, args: WriteFile, limit: usize) -> Result<Value> {
             let mut file = target.open(libc::O_RDWR | libc::O_CREAT | libc::O_APPEND)?;
             file.write_all(bytes)?;
             use std::io::Seek;
+            file.flush()?;
+            let expected_len = file.metadata()?.len();
             file.rewind()?;
-            let mut sha = Sha256::new();
-            let mut buf = [0; 65536];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                sha.update(&buf[..n]);
+            let digest = hash_exact(&file, expected_len)?;
+            if file.metadata()?.len() != expected_len {
+                return Err(Conflict);
             }
-            hex_digest(&sha.finalize())
+            digest
         }
         _ => {
             target
@@ -836,6 +875,22 @@ async fn git_status(dir: File, git: tempfile::TempDir) -> Option<String> {
     probe(&mut command, 5).await
 }
 
+async fn collect_versions(
+    mut probes: tokio::task::JoinSet<Option<(&'static str, String)>>,
+) -> std::collections::BTreeMap<&'static str, String> {
+    let mut versions = std::collections::BTreeMap::new();
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok(Some((name, version))) => {
+                versions.insert(name, version);
+            }
+            Ok(None) => (),
+            Err(_) => tracing::warn!("workspace version probe failed"),
+        }
+    }
+    versions
+}
+
 async fn snapshot(state: Arc<WorkerState>, args: Value, limit: usize) -> Result<Value> {
     let args: Snapshot = parse(args)?;
     let path = relative(&args.path)?;
@@ -862,12 +917,7 @@ async fn snapshot(state: Arc<WorkerState>, args: Value, limit: usize) -> Result<
         None => None,
     };
     drop(guard);
-    let mut versions = std::collections::BTreeMap::new();
-    while let Some(Ok(result)) = probes.join_next().await {
-        if let Some((name, version)) = result {
-            versions.insert(name, version);
-        }
-    }
+    let versions = collect_versions(probes).await;
     let mut structure = vec![];
     let mut key_files = vec![];
     let mut git = vec![];
@@ -1006,4 +1056,18 @@ async fn git_status_uses_original_directory_after_replacement() {
         "{status}"
     );
     assert!(!status.contains("decoy"));
+}
+
+#[tokio::test]
+async fn probe_panic_preserves_remaining_versions() {
+    let mut probes = tokio::task::JoinSet::new();
+    let failed = probes.spawn(async { panic!("probe failed") });
+    while !failed.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    probes.spawn(async { Some(("git", "one".into())) });
+    probes.spawn(async { Some(("cargo", "two".into())) });
+    let versions = collect_versions(probes).await;
+    assert_eq!(versions["git"], "one");
+    assert_eq!(versions["cargo"], "two");
 }

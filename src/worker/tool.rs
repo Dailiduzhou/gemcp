@@ -70,7 +70,26 @@ impl Error {
 }
 
 pub(super) fn success(text: String, structured: Value) -> Value {
-    json!({"ok":true,"text":text,"structured":structured})
+    Value::Object(serde_json::Map::from_iter([
+        ("ok".into(), Value::Bool(true)),
+        ("text".into(), Value::String(text)),
+        ("structured".into(), structured),
+    ]))
+}
+
+// Consume the shared field before strict per-tool deserialization.
+pub(super) fn output_budget(args: &mut Value, default: usize) -> Result<usize> {
+    match args
+        .as_object_mut()
+        .ok_or(InvalidArguments)?
+        .remove("max_output_bytes")
+    {
+        Some(value) => value
+            .as_u64()
+            .map(crate::config::clamp_output_bytes)
+            .ok_or(InvalidArguments),
+        None => Ok(default),
+    }
 }
 
 pub(super) fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
@@ -86,4 +105,32 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
         return Err(InvalidArguments);
     }
     serde_json::from_value(args).map_err(|_| InvalidArguments)
+}
+
+#[test]
+fn output_budget_requires_unsigned_integers_and_clamps_before_narrowing() {
+    assert_eq!(output_budget(&mut json!({}), 4096), Ok(4096));
+    for invalid in [
+        Value::Null,
+        json!(-1),
+        json!(1.0),
+        json!("1024"),
+        json!(true),
+    ] {
+        assert_eq!(
+            output_budget(&mut json!({"max_output_bytes":invalid}), 4096),
+            Err(InvalidArguments)
+        );
+    }
+    for (value, expected) in [
+        (0, 1024),
+        (1024, 1024),
+        (8193, 8193),
+        (1_048_576, 1_048_576),
+        (u64::MAX, 1_048_576),
+    ] {
+        let mut args = json!({"max_output_bytes":value,"path":"."});
+        assert_eq!(output_budget(&mut args, 4096), Ok(expected));
+        assert_eq!(args, json!({"path":"."}));
+    }
 }

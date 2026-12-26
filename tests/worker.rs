@@ -107,6 +107,7 @@ async fn reachable_target_refuses_startup_before_accept() {
             || async { panic!("accepted before startup check") },
             move || async move {
                 IsolationReport {
+                    probe_failed: false,
                     reachable: vec![target],
                 }
             },
@@ -179,6 +180,7 @@ impl Local {
                 move || {
                     assert!(!failed.load(Ordering::Relaxed), "simulated monitor failure");
                     std::future::ready(IsolationReport {
+                        probe_failed: false,
                         reachable: if target.load(Ordering::Relaxed) {
                             vec![address(&None)]
                         } else {
@@ -270,22 +272,37 @@ async fn exercise(client: Arc<WorkerClient>, dir: &Path) {
     }
 }
 
+async fn create_stale_socket(path: &Path) -> io::Result<()> {
+    let stale = UnixListener::bind(path)?;
+    drop(stale);
+    // Parallel tests using Command::pre_exec can briefly hold the inherited
+    // fd between fork() and exec() before O_CLOEXEC closes it.
+    timeout(LIMIT, async {
+        loop {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                _ => sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stale socket stayed active"))?
+}
+
 #[tokio::test]
 async fn worker_roundtrips_stale_socket_and_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w");
     let target = address(&tcp_listener().await);
-    match UnixListener::bind(&path) {
-        Ok(stale) => drop(stale),
-        Err(error) => {
-            fallback(error, "Unix");
-            let local = Local::start();
-            timeout(LIMIT, exercise(local.client.clone(), local.dir.path()))
-                .await
-                .unwrap();
-            local.shutdown().await;
-            return;
-        }
+    if let Err(error) = create_stale_socket(&path).await {
+        fallback(error, "Unix");
+        let local = Local::start();
+        timeout(LIMIT, exercise(local.client.clone(), local.dir.path()))
+            .await
+            .unwrap();
+        local.shutdown().await;
+        return;
     }
     let client = Arc::new(WorkerClient::new(path.clone(), LIMIT));
     tokio::select! {
@@ -333,9 +350,8 @@ async fn periodic_quarantine_and_recovery() {
     let addr = address(&listener);
     if listener.is_some() {
         drop(listener);
-        match UnixListener::bind(&path) {
-            Ok(stale) => {
-                drop(stale);
+        match create_stale_socket(&path).await {
+            Ok(()) => {
                 let client = WorkerClient::new(path.clone(), LIMIT);
                 tokio::select! {
                     biased;

@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use crate::error::KeyError;
 
 const FILE_NAME: &str = "test-key";
+const MAX_KEY_FILE_BYTES: u64 = 1024;
 const KEY_LEN: usize = 43;
 
 pub fn valid_format(bytes: &[u8]) -> bool {
@@ -32,6 +33,8 @@ struct Stamp {
     // Atomic replacements can have identical lengths and timestamps.
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    mode: u32,
 }
 
 impl Stamp {
@@ -41,6 +44,8 @@ impl Stamp {
             len: meta.len(),
             #[cfg(unix)]
             inode: meta.ino(),
+            #[cfg(unix)]
+            mode: meta.mode() & 0o7777,
         })
     }
 }
@@ -52,8 +57,18 @@ struct Snapshot {
 
 impl Snapshot {
     fn load(path: &Path) -> Result<Self, KeyError> {
-        let mut file = match File::open(path) {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = match options.open(path) {
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(KeyError::Invalid),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(KeyError::Missing),
+            // Some special files (e.g. Unix sockets) cannot be opened at all.
+            Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => {
+                return Err(KeyError::Invalid);
+            }
             result => result?,
         };
         // Always snapshot the open descriptor, even if rotation races this read.
@@ -62,12 +77,18 @@ impl Snapshot {
             return Err(KeyError::Invalid);
         }
         #[cfg(unix)]
-        if meta.mode() & 0o077 != 0 {
+        let meta = if meta.mode() & 0o7777 != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
             warn!("tightened test key file permissions to 0600");
-        }
+            file.metadata()?
+        } else {
+            meta
+        };
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+            return Err(KeyError::Invalid);
+        }
         let key = std::str::from_utf8(&bytes)
             .map_err(|_| KeyError::Invalid)?
             .trim_end();
@@ -118,26 +139,20 @@ impl KeyStore {
         builder.mode(0o700);
         builder.recursive(true).create(dir)?;
 
-        let tmp = dir.join("test-key.tmp");
-        let mut options = OpenOptions::new();
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".test-key.")
+            .tempfile_in(dir)?;
         #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.write(true).create_new(true).open(&tmp)?;
-        let result = (|| -> io::Result<()> {
-            file.write_all(key.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, dir.join(FILE_NAME))
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(key.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(FILE_NAME)).map_err(|e| e.error)?;
         Ok(key)
     }
 
     fn refresh(&self, current: &mut Snapshot) -> Result<(), KeyError> {
-        if Stamp::new(&fs::metadata(&self.path)?)? != current.stamp {
+        if Stamp::new(&fs::symlink_metadata(&self.path)?)? != current.stamp {
             *current = Snapshot::load(&self.path)?;
         }
         Ok(())

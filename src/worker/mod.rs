@@ -105,10 +105,19 @@ pub(crate) async fn handle(
     let request = protocol::read_frame(&mut stream, MAX_FRAME_BYTES)
         .await
         .and_then(|bytes| protocol::decode_request(&bytes));
-    let mut response = match request {
+    let response = match request {
         Ok(request) => dispatch(request, state).await,
         Err(error) => error.into_response(),
     };
+    write_response(&mut stream, response).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn write_response(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    response: Response,
+) -> Result<(), ProtocolError> {
     let encode = |response: &Response| {
         serde_json::to_vec(response).map_err(|_| ProtocolError::Invalid {
             code: ErrorCode::Internal,
@@ -119,12 +128,12 @@ pub(crate) async fn handle(
     // Text and structured output can both contain the same control bytes,
     // each expanding to six bytes in JSON. Never send a partial result.
     if bytes.len() > MAX_FRAME_BYTES {
-        response = Response::failure(response.id, ErrorCode::TooLarge);
-        bytes = encode(&response)?;
+        bytes = encode(&Response::failure(response.id, ErrorCode::TooLarge))?;
+        if bytes.len() > MAX_FRAME_BYTES {
+            bytes = encode(&Response::failure(None, ErrorCode::TooLarge))?;
+        }
     }
-    protocol::write_frame(&mut stream, &bytes).await?;
-    stream.shutdown().await?;
-    Ok(())
+    protocol::write_frame(stream, &bytes).await
 }
 
 // Only unlink the socket we created, even if a replacement worker has started.
@@ -145,12 +154,39 @@ impl Drop for BoundSocket<'_> {
     }
 }
 
+fn stale_socket(probe: io::Result<()>) -> io::Result<bool> {
+    use io::ErrorKind::*;
+    match probe {
+        Err(e) if e.kind() == ConnectionRefused => Ok(true),
+        Err(e) if e.kind() == NotFound => Ok(false),
+        Err(e) if !matches!(e.kind(), WouldBlock | PermissionDenied) => Err(e),
+        _ => Err(io::Error::new(AddrInUse, "worker socket is already in use")),
+    }
+}
+
+fn private_parent(path: &Path) -> io::Result<bool> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(fs::metadata(dir)?.mode() & 0o077 == 0)
+}
+
 fn bind(path: &Path) -> Result<(UnixListener, BoundSocket<'_>), WorkerError> {
     if let Some(dir) = path.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            let probe = std::os::unix::net::UnixStream::connect(path).map(drop);
+            if stale_socket(probe)? {
+                let current = fs::symlink_metadata(path)?;
+                if current.ino() != meta.ino() || current.dev() != meta.dev() {
+                    return Err(io::Error::from(io::ErrorKind::AddrInUse).into());
+                }
+                fs::remove_file(path)?;
+            }
+        }
         Ok(_) => return Err(WorkerError::NotSocket),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
@@ -163,6 +199,9 @@ fn bind(path: &Path) -> Result<(UnixListener, BoundSocket<'_>), WorkerError> {
     // Some file sharing layers reject chmod on sockets; the 0700 directory already
     // restricts access to the owner, so a failed chmod is not fatal.
     if let Err(error) = fs::set_permissions(path, Permissions::from_mode(0o660)) {
+        if !private_parent(path)? {
+            return Err(error.into());
+        }
         warn!(%error, "could not set worker socket mode to 0660");
     }
     Ok((listener, socket))
@@ -192,6 +231,14 @@ pub async fn run(cfg: WorkerConfig) -> Result<(), WorkerError> {
         },
     )
     .await
+}
+
+fn check_request_task(joined: Result<(), tokio::task::JoinError>) {
+    if let Err(err) = joined
+        && !err.is_cancelled()
+    {
+        warn!("worker request task failed");
+    }
 }
 
 pub(crate) async fn serve<
@@ -240,7 +287,7 @@ pub(crate) async fn serve<
             signal = &mut shutdown => break signal.map_err(WorkerError::Io),
             _ = monitor.join_next() => break Err(WorkerError::Isolation),
             _ = cleanup.tick() => state.jobs.cleanup(),
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => check_request_task(joined),
             stream = accept() => {
                 let stream = match stream {
                     Ok(stream) => stream,
@@ -266,8 +313,168 @@ pub(crate) async fn serve<
     while !tasks.is_empty() {
         tokio::select! {
             _ = monitor.join_next() => return Err(WorkerError::Isolation),
-            _ = tasks.join_next() => (),
+            Some(joined) = tasks.join_next() => check_request_task(joined),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn all_tool_families_reject_invalid_output_budgets() {
+        let cfg = WorkerConfig::from_vars(|key| {
+            (key == "GEMCP_FORBIDDEN_TARGETS").then(|| "127.0.0.1:1".into())
+        })
+        .unwrap();
+        let state = WorkerState::new(&cfg.config);
+        for (op, args) in [
+            ("list_files", json!({"path":"."})),
+            ("job_status", json!({"job_id":"missing"})),
+            ("web_fetch", json!({"url":"invalid"})),
+        ] {
+            for value in [
+                serde_json::Value::Null,
+                json!(-1),
+                json!(1.5),
+                json!("42"),
+                json!(false),
+            ] {
+                let mut args = args.clone();
+                args["max_output_bytes"] = value;
+                let request = Request {
+                    v: protocol::VERSION,
+                    id: "test".into(),
+                    op: op.into(),
+                    args,
+                };
+                assert_eq!(
+                    dispatch(request, state.clone()).await.result.unwrap(),
+                    tool::Error::InvalidArguments.response(),
+                    "{op}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_error_id_falls_back_to_null() {
+        for len in [65, MAX_FRAME_BYTES - 16] {
+            let id = "x".repeat(len);
+            let request = serde_json::to_vec(&json!({"id":id})).unwrap();
+            assert!(request.len() <= MAX_FRAME_BYTES);
+            let error = protocol::decode_request(&request).unwrap_err();
+            let mut wire = Vec::new();
+            write_response(&mut wire, error.into_response())
+                .await
+                .unwrap();
+            let frame = protocol::read_frame(&mut wire.as_slice(), MAX_FRAME_BYTES)
+                .await
+                .unwrap();
+            let reply = protocol::decode_response(&frame).unwrap();
+            if len == 65 {
+                assert_eq!(reply.id, Some(id));
+                assert_eq!(reply.error.unwrap().code, ErrorCode::BadRequest);
+            } else {
+                assert_eq!(reply.id, None);
+                assert_eq!(reply.error.unwrap().code, ErrorCode::TooLarge);
+            }
+        }
+    }
+
+    #[test]
+    fn only_refused_connections_allow_unlink() {
+        use io::ErrorKind::*;
+        for probe in [Ok(()), Err(WouldBlock.into()), Err(PermissionDenied.into())] {
+            assert_eq!(stale_socket(probe).unwrap_err().kind(), AddrInUse);
+        }
+        assert!(stale_socket(Err(ConnectionRefused.into())).unwrap());
+        assert!(!stale_socket(Err(NotFound.into())).unwrap());
+        assert_eq!(
+            stale_socket(Err(TimedOut.into())).unwrap_err().kind(),
+            TimedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn bind_protects_active_and_replaces_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        let listener = match UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                use io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Unix bind denied ({e}), socket replacement unverified"
+                );
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let _initial = match UnixStream::connect(&path).await {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                use io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Unix connect denied ({e}), socket replacement unverified"
+                );
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let _ = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("initial accept timed out")
+            .unwrap();
+        assert!(
+            matches!(bind(&path), Err(WorkerError::Io(e)) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        let _probe = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("probe accept timed out")
+            .unwrap();
+        let _client = UnixStream::connect(&path).await.unwrap();
+        let _peer = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("client accept timed out")
+            .unwrap();
+        drop(listener);
+        // Parallel tests using Command::pre_exec can briefly hold the inherited
+        // listener fd between fork() and exec() before O_CLOEXEC closes it.
+        timeout(Duration::from_secs(2), async {
+            while !matches!(
+                std::os::unix::net::UnixStream::connect(&path),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropped listener socket never became stale");
+        let (_new, _guard) = bind(&path).unwrap();
+        UnixStream::connect(&path).await.unwrap();
+    }
+
+    #[test]
+    fn bind_preserves_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        fs::write(&path, "keep").unwrap();
+        assert!(matches!(bind(&path), Err(WorkerError::NotSocket)));
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    }
+
+    #[test]
+    fn chmod_fallback_requires_private_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        for (mode, private) in [(0o700, true), (0o750, false), (0o701, false)] {
+            fs::set_permissions(dir.path(), Permissions::from_mode(mode)).unwrap();
+            assert_eq!(private_parent(&path).unwrap(), private);
+        }
+    }
 }

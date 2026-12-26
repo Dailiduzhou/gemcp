@@ -1,6 +1,6 @@
 use super::{
     WorkerState,
-    tool::{Error::*, Result, parse, success},
+    tool::{Error::*, Result, output_budget, parse, success},
 };
 use crate::config::valid_hostname;
 use encoding_rs::{Encoding, UTF_8};
@@ -30,17 +30,14 @@ const MAX_HEADER_BYTES: u64 = 128 * 1024;
 #[serde(deny_unknown_fields)]
 struct Args {
     url: String,
-    max_output_bytes: Option<u64>,
 }
 
-pub(super) async fn execute(state: &WorkerState, args: Value) -> Result<Value> {
+pub(super) async fn execute(state: &WorkerState, mut args: Value) -> Result<Value> {
+    let limit = output_budget(&mut args, state.max_output_bytes)?;
     let args: Args = parse(args)?;
     if args.url.is_empty() {
         return Err(InvalidArguments);
     }
-    let limit = args
-        .max_output_bytes
-        .map_or(state.max_output_bytes, |n| n.clamp(1024, 1048576) as usize);
     let resolve = |host: String, port| async move {
         #[cfg(test)]
         if let Some((_, ip)) = &state.web_fixture {
@@ -343,6 +340,7 @@ fn decode(response: &Response) -> Result<(String, String)> {
         .as_deref()
         .unwrap_or("text/plain")
         .split(';');
+    // str::split yields at least one field, even for an empty header.
     let media = parts.next().unwrap().trim().to_ascii_lowercase();
     let html = matches!(media.as_str(), "text/html" | "application/xhtml+xml");
     let text = media.strip_prefix("text/").is_some_and(|subtype| {
@@ -498,6 +496,7 @@ fn html_to_text(input: &str) -> String {
         pos += end + 2;
         let tag = tag[..end].trim_end();
         let closing = tag.starts_with('/');
+        // str::split also yields a first field for an empty tag.
         let name = tag
             .trim_start_matches('/')
             .split([' ', '\n', '\r', '\t', '/', '\u{c}'])

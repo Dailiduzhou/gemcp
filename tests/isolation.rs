@@ -107,7 +107,10 @@ async fn monitor_remains_quarantined_while_recheck_is_pending() {
         Duration::from_millis(10),
         || async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            isolation::IsolationReport { reachable: vec![] }
+            isolation::IsolationReport {
+                probe_failed: false,
+                reachable: vec![],
+            }
         },
         |_| panic!("pending check should not change isolation"),
     );

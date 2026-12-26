@@ -185,9 +185,8 @@ pub async fn write_frame(
     bytes: &[u8],
 ) -> Result<(), ProtocolError> {
     check_length(bytes.len(), MAX_FRAME_BYTES)?;
-    writer
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .await?;
+    let len = u32::try_from(bytes.len()).map_err(|_| ProtocolError::TooLarge)?;
+    writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(bytes).await?;
     Ok(())
 }

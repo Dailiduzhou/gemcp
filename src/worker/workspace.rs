@@ -14,6 +14,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno_ptr;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+use libc::__error as errno_ptr;
+
 use super::tool::{
     Error::{self, *},
     Result,
@@ -346,15 +351,8 @@ impl Workspace {
         let mut remaining = DIRECTORY_LIMIT;
         let mut entries = vec![];
         let mut truncated = false;
-        let stream = DirectoryStream::new(dir.try_clone()?)?;
-        loop {
-            // SAFETY: the stream is exclusively owned and the name is copied
-            // before readdir invalidates the entry on its next call.
-            let entry = unsafe { libc::readdir(stream.0) };
-            if entry.is_null() {
-                break;
-            }
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let mut stream = DirectoryStream::new(dir.try_clone()?)?;
+        while let Some(name) = stream.next_name()? {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
@@ -385,7 +383,7 @@ impl Workspace {
             entries.push(Entry {
                 path: name,
                 directory,
-                size: stat.st_size as u64,
+                size: entry_size(stat.st_size)?,
             });
         }
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -421,9 +419,36 @@ impl Workspace {
     }
 }
 
+fn entry_size(size: libc::off_t) -> io::Result<u64> {
+    u64::try_from(size).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn readdir_end(errno: libc::c_int) -> io::Result<()> {
+    if errno == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+}
+
 struct DirectoryStream(*mut libc::DIR);
 
 impl DirectoryStream {
+    fn next_name(&mut self) -> io::Result<Option<&CStr>> {
+        // SAFETY: errno is thread-local. The exclusive borrow keeps the stream
+        // live and prevents another readdir while the name is borrowed.
+        unsafe {
+            let errno = errno_ptr();
+            *errno = 0;
+            let entry = libc::readdir(self.0);
+            if entry.is_null() {
+                readdir_end(*errno)?;
+                return Ok(None);
+            }
+            Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr())))
+        }
+    }
+
     fn new(dir: File) -> Result<Self> {
         // SAFETY: fdopendir consumes the descriptor only on success.
         let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
@@ -504,6 +529,7 @@ impl Target<'_> {
             self.check_parent(parent).map_err(|_| Conflict)?;
             let opened = file.metadata()?;
             let named = stat_at(&self.parent, &tmp).map_err(|_| Conflict)?;
+            // Match MetadataExt::dev() even where dev_t is signed (macOS).
             #[allow(clippy::unnecessary_cast)]
             if named.st_dev as u64 != opened.dev() || named.st_ino as u64 != opened.ino() {
                 return Err(Conflict);
@@ -528,6 +554,24 @@ impl Target<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readdir_distinguishes_eof_from_io_failure() {
+        assert!(readdir_end(0).is_ok());
+        assert_eq!(
+            readdir_end(libc::EIO).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+    }
+
+    #[test]
+    fn entry_size_rejects_negative_values() {
+        assert_eq!(entry_size(0).unwrap(), 0);
+        assert_eq!(
+            entry_size(-1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn escape_and_link_errno_are_safe_errors() {

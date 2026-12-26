@@ -11,6 +11,15 @@ use tracing_subscriber::EnvFilter;
 
 use crate::error::ConfigError;
 
+pub(crate) const MIN_OUTPUT_BYTES: usize = 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1_048_576;
+
+pub(crate) fn clamp_output_bytes(value: u64) -> usize {
+    usize::try_from(value)
+        .unwrap_or(MAX_OUTPUT_BYTES)
+        .clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
+}
+
 pub(crate) fn valid_hostname(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
@@ -228,8 +237,9 @@ impl<F: Fn(&str) -> Option<OsString>> Env<F> {
     }
 }
 
+const DOMAIN_EXPECTED: &str = "a hostname without a scheme, port, path or whitespace";
+
 struct GatewayBase {
-    domain: Option<Hostname>,
     bind: IpAddr,
     port: u16,
     workers: Option<NonZeroUsize>,
@@ -240,20 +250,9 @@ struct GatewayBase {
 }
 
 impl GatewayBase {
-    fn read(
-        env: &Env<impl Fn(&str) -> Option<OsString>>,
-        require_domain: bool,
-    ) -> Result<Self, ConfigError> {
-        let variable = "GEMCP_DOMAIN";
-        let expected = "a hostname without a scheme, port, path or whitespace";
-        let domain = if require_domain {
-            Some(env.required(variable, expected)?)
-        } else {
-            env.optional(variable, expected)?
-        };
+    fn read(env: &Env<impl Fn(&str) -> Option<OsString>>) -> Result<Self, ConfigError> {
         // Key commands validate the same gateway settings in the same order as serve.
         Ok(Self {
-            domain,
             bind: env
                 .optional("GEMCP_BIND", "an IP address")?
                 .unwrap_or_else(|| [127, 0, 0, 1].into()),
@@ -274,11 +273,12 @@ impl ServeConfig {
 
     pub fn from_vars(get: impl Fn(&str) -> Option<OsString>) -> Result<Loaded<Self>, ConfigError> {
         let env = Env(get);
-        let base = GatewayBase::read(&env, true)?;
+        let domain = env.required("GEMCP_DOMAIN", DOMAIN_EXPECTED)?;
+        let base = GatewayBase::read(&env)?;
         Ok(Loaded {
             logging: base.logging,
             config: Self {
-                domain: base.domain.expect("GatewayBase required a domain"),
+                domain,
                 bind: base.bind,
                 port: base.port,
                 workers: base.workers,
@@ -299,11 +299,13 @@ impl KeyConfig {
     }
 
     pub fn from_vars(get: impl Fn(&str) -> Option<OsString>) -> Result<Loaded<Self>, ConfigError> {
-        let base = GatewayBase::read(&Env(get), false)?;
+        let env = Env(get);
+        let domain = env.optional("GEMCP_DOMAIN", DOMAIN_EXPECTED)?;
+        let base = GatewayBase::read(&env)?;
         Ok(Loaded {
             logging: base.logging,
             config: Self {
-                domain: base.domain,
+                domain,
                 port: base.port,
                 key_dir: base.key_dir,
             },
@@ -377,6 +379,17 @@ mod tests {
                 .iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, v)| v.into())
+        }
+    }
+
+    #[test]
+    fn output_clamp_matches_environment_bounds() {
+        let min = clamp_output_bytes(0);
+        let max = clamp_output_bytes(u64::MAX);
+        for value in [min - 1, min, max, max + 1] {
+            let parsed =
+                Env(vars(&[("GEMCP_MAX_OUTPUT_BYTES", &value.to_string())])).output_limit();
+            assert_eq!(parsed.ok(), (min..=max).contains(&value).then_some(value));
         }
     }
 

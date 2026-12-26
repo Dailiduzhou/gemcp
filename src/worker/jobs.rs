@@ -1,5 +1,5 @@
 use super::{
-    tool::{Error::*, Result, parse, success},
+    tool::{Error::*, Result, output_budget, parse, success},
     workspace::Workspace,
 };
 use crate::config::JobLimits;
@@ -204,14 +204,7 @@ impl JobManager {
         default_limit: usize,
     ) -> Result<Value> {
         self.cleanup();
-        let limit = match args
-            .as_object_mut()
-            .ok_or(InvalidArguments)?
-            .remove("max_output_bytes")
-        {
-            Some(n) => n.as_u64().ok_or(InvalidArguments)?.clamp(1024, 1048576) as usize,
-            None => default_limit,
-        };
+        let limit = output_budget(&mut args, default_limit)?;
         match op {
             "exec_command" => {
                 let args: Exec = parse(args)?;
@@ -311,7 +304,11 @@ impl JobManager {
         let file = tempfile::tempfile().map_err(|_| Internal)?;
         registry.sequence = registry.sequence.checked_add(1).ok_or(Internal)?;
         let child = command.spawn().map_err(|_| Internal)?;
-        let pgid = child.id().ok_or(Internal)? as libc::pid_t;
+        let pgid = child
+            .id()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+            .filter(|&pid| pid > 0)
+            .ok_or(Internal)?;
         let started = Instant::now();
         let job = Arc::new(Job {
             id: format!("job_{:016x}_{:02}", self.instance, registry.sequence),
@@ -378,20 +375,7 @@ impl JobManager {
             signal_group(pgid, libc::SIGKILL);
         }
         let exit = child.wait().await.ok();
-        let mut read_error = false;
-        let drain = async {
-            while let Some(result) = readers.join_next().await {
-                read_error |= !matches!(result, Ok(Ok(())));
-            }
-        };
-        // A process that explicitly left the group may still hold a pipe.
-        if timeout(Duration::from_secs(1), drain).await.is_err() {
-            readers.shutdown().await;
-            read_error = true;
-        }
-        if read_error {
-            tracing::warn!("command output could not be fully drained");
-        }
+        job.drain_readers(readers, Duration::from_secs(1)).await;
         // Descendants may have closed both pipes before the kill. Give their
         // parent time to reap them, without waiting indefinitely for zombies.
         let _ = timeout(REAP_GRACE, async {
@@ -422,6 +406,7 @@ impl JobManager {
 }
 
 fn exited(pid: libc::pid_t) -> io::Result<bool> {
+    let id = libc::id_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
     loop {
         // SAFETY: zero initialization also covers WNOHANG with no state change.
         // waitid writes to this local siginfo and WNOWAIT leaves reaping to Tokio.
@@ -429,7 +414,7 @@ fn exited(pid: libc::pid_t) -> io::Result<bool> {
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
-                pid as libc::id_t,
+                id,
                 &mut info,
                 libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
             )
@@ -472,6 +457,24 @@ fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 }
 
 impl Job {
+    async fn drain_readers(&self, mut readers: JoinSet<io::Result<()>>, budget: Duration) {
+        let mut read_error = false;
+        let drain = async {
+            while let Some(result) = readers.join_next().await {
+                read_error |= !matches!(result, Ok(Ok(())));
+            }
+        };
+        // A process that explicitly left the group may still hold a pipe.
+        if timeout(budget, drain).await.is_err() {
+            readers.shutdown().await;
+            read_error = true;
+        }
+        if read_error {
+            self.log.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+            tracing::warn!("command output could not be fully drained");
+        }
+    }
+
     async fn read_pipe(self: Arc<Self>, mut pipe: impl AsyncRead + Unpin) -> io::Result<()> {
         let mut buf = vec![0; 64 * 1024];
         loop {
@@ -533,7 +536,11 @@ impl Job {
         let failed = log.failed;
         let eof = finish.is_some() && start + bytes.len() as u64 == log.total;
         drop(log);
-        let (output, consumed) = decode(&bytes, budget, eof);
+        // Mirror the gateway's structured limit. Reserve 1 KiB for fixed keys,
+        // job ID, status and numeric fields. At the maximum limit this also
+        // leaves 2 KiB for headers and framing around the two copies of output.
+        let json_budget = limit.saturating_mul(2).max(16 * 1024) - 1024;
+        let (output, consumed) = decode(&bytes, budget, json_budget, eof);
         Ok(self.response(
             finish,
             dropped,
@@ -557,7 +564,8 @@ impl Job {
         let elapsed = finish
             .map_or_else(Instant::now, |f| f.when)
             .duration_since(self.started)
-            .as_millis() as u64;
+            .as_millis();
+        let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
         let mut text = format!(
             "job_id={} status={status} elapsed_ms={elapsed} next_cursor={next} dropped_bytes={dropped}",
             self.id
@@ -600,10 +608,15 @@ struct Log {
     failed: bool,
 }
 
+// Bound the stream distance by the in-memory buffer, even on narrow targets.
+fn bounded_len(distance: u64, limit: usize) -> usize {
+    usize::try_from(distance).unwrap_or(limit).min(limit)
+}
+
 impl Log {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let offset = self.total % LOG_CAP;
-        let first = bytes.len().min((LOG_CAP - offset) as usize);
+        let first = bounded_len(LOG_CAP - offset, bytes.len());
         let end = self.total + bytes.len() as u64;
         // Even a failed write can have partially overwritten old ring data.
         self.dropped = end.saturating_sub(LOG_CAP);
@@ -616,11 +629,11 @@ impl Log {
     }
 
     fn read(&self, start: u64, budget: usize) -> io::Result<Vec<u8>> {
-        let len = (self.total - start).min(budget as u64) as usize;
+        let len = bounded_len(self.total - start, budget);
         let mut bytes = vec![0; len];
         if len > 0 {
             let offset = start % LOG_CAP;
-            let first = len.min((LOG_CAP - offset) as usize);
+            let first = bounded_len(LOG_CAP - offset, len);
             self.file.read_exact_at(&mut bytes[..first], offset)?;
             if first < len {
                 self.file.read_exact_at(&mut bytes[first..], 0)?;
@@ -632,19 +645,26 @@ impl Log {
 
 // Invalid sequences expand to U+FFFD. Account for rendered and source bytes
 // separately and defer an incomplete final scalar until more data or EOF.
-fn decode(bytes: &[u8], budget: usize, eof: bool) -> (String, usize) {
+fn decode(bytes: &[u8], budget: usize, mut json_budget: usize, eof: bool) -> (String, usize) {
     let mut output = String::with_capacity(bytes.len());
     let mut used = 0;
     for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid();
-        let take = valid.floor_char_boundary((budget - output.len()).min(valid.len()));
-        output.push_str(&valid[..take]);
-        used += take;
+        for ch in chunk.valid().chars() {
+            let escaped = match ch {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                '\x00'..='\x1f' => 6,
+                _ => ch.len_utf8(),
+            };
+            if escaped > json_budget || output.len() + ch.len_utf8() > budget {
+                return (output, used);
+            }
+            output.push(ch);
+            used += ch.len_utf8();
+            json_budget -= escaped;
+        }
         let bad = chunk.invalid();
-        if take < valid.len()
-            || bad.is_empty()
-            || output.len() + char::REPLACEMENT_CHARACTER.len_utf8() > budget
-        {
+        let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+        if bad.is_empty() || output.len() + replacement > budget || replacement > json_budget {
             break;
         }
         if !eof
@@ -655,6 +675,7 @@ fn decode(bytes: &[u8], budget: usize, eof: bool) -> (String, usize) {
         }
         output.push(char::REPLACEMENT_CHARACTER);
         used += bad.len();
+        json_budget -= replacement;
     }
     (output, used)
 }
@@ -663,6 +684,61 @@ fn decode(bytes: &[u8], budget: usize, eof: bool) -> (String, usize) {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn escaped_log_pages_fit_both_budgets_and_advance_by_source_bytes() {
+        let manager = JobManager::with_limits(1, 1, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let job = manager
+            .start(&ws, parse(json!({"command":"true"})).unwrap())
+            .unwrap();
+        job.wait().await;
+        let mut bytes = vec![1; 24_000];
+        bytes.extend_from_slice(&b"\"\\\n\r\t\x08\x0c".repeat(3200));
+        bytes.extend_from_slice(&"界🦀".repeat(3000).into_bytes());
+        bytes.extend_from_slice(&b"\xff\xe2\x82a".repeat(3000));
+        bytes.extend_from_slice(b"\xf0\x9f");
+        job.log.lock().unwrap().append(&bytes).unwrap();
+        for limit in [1024, 8192, 32_768] {
+            let mut cursor = 0;
+            let mut assembled = String::new();
+            while cursor < bytes.len() {
+                let page = job.read_snapshot(Some(cursor as u64), limit).unwrap();
+                let data = &page["structured"];
+                assert!(page["text"].as_str().unwrap().len() <= limit);
+                assert!(serde_json::to_vec(data).unwrap().len() <= (limit * 2).max(16 * 1024));
+                let next = data["next_cursor"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                assert!(next > cursor && next <= bytes.len());
+                let output = data["output"].as_str().unwrap();
+                assert_eq!(output, String::from_utf8_lossy(&bytes[cursor..next]));
+                assembled.push_str(output);
+                cursor = next;
+            }
+            assert_eq!(assembled, String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn maximum_escaped_log_page_fits_worker_frame() {
+        let manager = JobManager::with_limits(1, 1, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let job = manager
+            .start(&ws, parse(json!({"command":"true"})).unwrap())
+            .unwrap();
+        job.wait().await;
+        let limit = crate::config::MAX_OUTPUT_BYTES;
+        job.log.lock().unwrap().append(&vec![1; limit]).unwrap();
+        let page = job.read_snapshot(None, limit).unwrap();
+        assert!(serde_json::to_vec(&page["structured"]).unwrap().len() <= limit * 2);
+        let reply = crate::protocol::Response::success("x".repeat(64), page);
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= crate::protocol::MAX_FRAME_BYTES);
+    }
 
     #[tokio::test]
     async fn retention_drops_anonymous_log_and_expires_id() {
@@ -738,6 +814,46 @@ mod tests {
         drop(reader);
         assert_eq!(manager.log_slots.available_permits(), 1);
         running.wait().await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_drain_preserves_output_and_exit_code() {
+        let manager = JobManager::with_limits(1, 1, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        for fault in ["read", "panic", "timeout"] {
+            let job = manager
+                .start(
+                    &ws,
+                    parse(json!({"command":"printf kept; exit 37"})).unwrap(),
+                )
+                .unwrap();
+            job.wait().await;
+            let mut readers = JoinSet::new();
+            match fault {
+                "read" => readers.spawn(
+                    job.clone().read_pipe(
+                        tokio_test::io::Builder::new()
+                            .read_error(io::ErrorKind::BrokenPipe.into())
+                            .build(),
+                    ),
+                ),
+                "panic" => readers.spawn(async { panic!("reader failed") }),
+                _ => readers.spawn(std::future::pending()),
+            };
+            job.drain_readers(readers, Duration::from_millis(50)).await;
+            let response = job.snapshot(None, 1024).await.unwrap();
+            let data = &response["structured"];
+            assert_eq!(data["log_error"], true);
+            assert_eq!(data["output"], "kept");
+            assert_eq!(data["exit_code"], 37);
+            assert!(
+                response["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("log capture failed")
+            );
+        }
     }
 
     #[tokio::test]
